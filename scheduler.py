@@ -297,7 +297,7 @@ def publish_report(client, number, lines):
     if existing and existing["body"] == body:
         return
     if existing:
-        client.request(f"{path}/{existing['id']}", {"body": body}, method="PATCH")
+        client.request(f"issues/comments/{existing['id']}", {"body": body}, method="PATCH")
     else:
         client.request(path, {"body": body})
 
