@@ -361,15 +361,14 @@ def queue_repair(client, config, pr, base, validation, report):
     repair = config.get("repair")
     if not repair or validation["conclusion"] != "failure":
         return False
-    failures = [job for job in client.pages(f"actions/runs/{validation['id']}/jobs", key="jobs")
-                if job["conclusion"] == "failure"]
-    if len(failures) != 1:
+    failed = [(job, {step["name"] for step in job.get("steps") or [] if step["conclusion"] == "failure"})
+              for job in client.pages(f"actions/runs/{validation['id']}/jobs", key="jobs")
+              if job["conclusion"] == "failure"]
+    match = next(((job, rule) for rule in repair["rules"] for job, steps in failed
+                  if rule["job"] == job["name"] and steps == {rule["step"]}), None)
+    if match is None:
         return False
-    job = failures[0]
-    failed_steps = {step["name"] for step in job.get("steps") or [] if step["conclusion"] == "failure"}
-    rule = next((r for r in repair["rules"] if r["job"] == job["name"] and failed_steps == {r["step"]}), None)
-    if rule is None:
-        return False
+    job, rule = match
     baseline = next((run for run in client.pages(
         f"actions/workflows/{config['validation_workflow']}/runs",
         key="workflow_runs", branch=config["branch"], event="push", head_sha=base)
