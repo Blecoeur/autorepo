@@ -54,10 +54,12 @@ class BlocklistTests(unittest.TestCase):
         for mutation in ({"enabled": False}, {"allow_bash": "yes"},
                          {"blocked_paths": []}, {"blocked_paths": ".github/**"},
                          {"blocked_paths": [".github/**", 7]},
-                         {"max_tokens": 2_000_000}, {"budget_cents": "5"}):
+                         {"max_tokens": 2_000_000}, {"max_tokens": -1}, {"budget_cents": "5"}):
             with self.subTest(mutation=mutation):
                 broken = {**client.policy, **mutation}
                 self.assertRaises(ValueError, read_policy, FakeGitHub(broken), "main")
+        uncapped = read_policy(FakeGitHub({**client.policy, "max_tokens": 0}), "main")
+        self.assertEqual(uncapped["max_tokens"], 0)
 
 
 class RepairRequestTests(unittest.TestCase):
@@ -97,11 +99,19 @@ class RepairRequestTests(unittest.TestCase):
             self.assertEqual((Path(env["REPAIR_PROMPT"])).read_text(), "repair the code")
             args = (Path(env["REPAIR_ARGS"])).read_text().split()
             self.assertEqual(args[:2], ["--agent", "auto-approve"])
+            self.assertEqual(args[args.index("--max-tokens") + 1], "800")
             self.assertEqual(args[args.index("--max-price") + 1], "0.5")
             self.assertIn("bash", args)
             with_bash = {**self.policy, "allow_bash": True}
             write_request(env, "repair the code", with_bash)
             self.assertNotIn("bash", (Path(env["REPAIR_ARGS"])).read_text().split())
+
+    def test_zero_max_tokens_omits_the_token_cap(self):
+        with tempfile.TemporaryDirectory() as folder:
+            env = {"REPAIR_PROMPT": str(Path(folder) / "prompt.txt"),
+                   "REPAIR_ARGS": str(Path(folder) / "args")}
+            write_request(env, "repair the code", {**self.policy, "max_tokens": 0})
+            self.assertNotIn("--max-tokens", (Path(env["REPAIR_ARGS"])).read_text().split())
 
     def test_attempt_limit_counts_previous_runs(self):
         client = FakeGitHub({**self.policy, "max_attempts": 4})
