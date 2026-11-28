@@ -59,7 +59,8 @@ def read_policy(client, base):
             or any(not isinstance(p, str) or not p for p in blocklist)):
         raise ValueError("Configure blocked repair paths as a non-empty list of patterns")
     for key, maximum in BUDGETS.items():
-        if type(policy[key]) is not int or not 1 <= policy[key] <= maximum:
+        minimum = 0 if key == "max_tokens" else 1
+        if type(policy[key]) is not int or not minimum <= policy[key] <= maximum:
             raise ValueError("Invalid repair budget: " + key)
     return policy
 
@@ -149,10 +150,11 @@ def build_prompt(client, env, base, head, run_id, policy):
 
 
 def write_request(env, prompt, policy):
-    args = ["--agent", "auto-approve",
-            "--max-tokens", str(policy["max_tokens"]),
-            "--max-price", str(policy["budget_cents"] / 100),
-            "--time-limit", str(policy["timeout_seconds"])]
+    args = ["--agent", "auto-approve"]
+    if policy["max_tokens"]:
+        args += ["--max-tokens", str(policy["max_tokens"])]
+    args += ["--max-price", str(policy["budget_cents"] / 100),
+             "--time-limit", str(policy["timeout_seconds"])]
     if policy.get("allow_bash") is not True:
         args += ["--disabled-tools", "bash"]
     Path(env["REPAIR_PROMPT"]).write_text(prompt)
