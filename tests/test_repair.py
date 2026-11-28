@@ -54,12 +54,14 @@ class BlocklistTests(unittest.TestCase):
         for mutation in ({"enabled": False}, {"allow_bash": "yes"},
                          {"blocked_paths": []}, {"blocked_paths": ".github/**"},
                          {"blocked_paths": [".github/**", 7]},
-                         {"max_tokens": 2_000_000}, {"max_tokens": -1}, {"budget_cents": "5"}):
+                         {"max_tokens": 2_000_000}, {"max_tokens": -1},
+                         {"timeout_seconds": -1}, {"budget_cents": "5"}):
             with self.subTest(mutation=mutation):
                 broken = {**client.policy, **mutation}
                 self.assertRaises(ValueError, read_policy, FakeGitHub(broken), "main")
-        uncapped = read_policy(FakeGitHub({**client.policy, "max_tokens": 0}), "main")
+        uncapped = read_policy(FakeGitHub({**client.policy, "max_tokens": 0, "timeout_seconds": 0}), "main")
         self.assertEqual(uncapped["max_tokens"], 0)
+        self.assertEqual(uncapped["timeout_seconds"], 0)
 
 
 class RepairRequestTests(unittest.TestCase):
@@ -106,12 +108,15 @@ class RepairRequestTests(unittest.TestCase):
             write_request(env, "repair the code", with_bash)
             self.assertNotIn("bash", (Path(env["REPAIR_ARGS"])).read_text().split())
 
-    def test_zero_max_tokens_omits_the_token_cap(self):
+    def test_zero_budgets_omit_their_cli_caps(self):
         with tempfile.TemporaryDirectory() as folder:
             env = {"REPAIR_PROMPT": str(Path(folder) / "prompt.txt"),
                    "REPAIR_ARGS": str(Path(folder) / "args")}
-            write_request(env, "repair the code", {**self.policy, "max_tokens": 0})
-            self.assertNotIn("--max-tokens", (Path(env["REPAIR_ARGS"])).read_text().split())
+            write_request(env, "repair the code", {**self.policy, "max_tokens": 0, "timeout_seconds": 0})
+            args = (Path(env["REPAIR_ARGS"])).read_text().split()
+            self.assertNotIn("--max-tokens", args)
+            self.assertNotIn("--time-limit", args)
+            self.assertIn("--max-price", args)
 
     def test_attempt_limit_counts_previous_runs(self):
         client = FakeGitHub({**self.policy, "max_attempts": 4})
