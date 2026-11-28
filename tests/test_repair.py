@@ -94,7 +94,7 @@ class RepairRequestTests(unittest.TestCase):
                                            if endpoint.startswith("contents/.github/autorepo-repair.json")
                                            else {"behind_by": 0, "ahead_by": 2,
                                                  "files": [{"filename": "package.json",
-                                                            "patch": "+" + "x" * 70_000}]})
+                                                            "patch": "x" * 70_000}]})
         env = {"REPAIR_PATHS": "", "REPAIR_DIAGNOSIS": "The upgrade renamed the exported helper."}
         prompt = build_prompt(client, env, "base", "head", 42, self.policy)
         self.assertIn("x" * 60_000, prompt)
