@@ -313,7 +313,7 @@ class ReconcileTests(unittest.TestCase):
             github.comments[0]["body"] = f"{REPORT_MARKER}\nstale"
             self.reconcile(github, config={**CONFIG, "pr_report": True})
             [(path, payload)] = [w for w in github.writes if w[0].startswith("issues/")]
-            self.assertEqual(path, "issues/1/comments/7")
+            self.assertEqual(path, "issues/comments/7")
             self.assertIn(REPORT_MARKER, payload["body"])
 
 
