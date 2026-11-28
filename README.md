@@ -33,7 +33,8 @@ run, a reproduced dependency incompatibility, and optional repair path hints.
 A project provides the trusted JSON policy in `.github/autorepo-repair.json`
 and keeps its validation workflow and test commands in its own repository. A
 configured CI failure rule can dispatch a repair automatically after the
-current base passes CI. Without that rule, a maintainer confirms the diagnosis
+current base passes CI. When several jobs fail in one validation run, the
+first configured rule matching any failed job wins. Without that rule, a maintainer confirms the diagnosis
 and starts the repair from the default branch. Audit, infrastructure, and
 unclassified failures stay in the deterministic workflow.
 

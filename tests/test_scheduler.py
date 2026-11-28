@@ -253,10 +253,38 @@ class ReconcileTests(unittest.TestCase):
         github = RepairGitHub(jobs)
         self.assertTrue(queue_repair(github, config, pr(1), BASE, run(pr(1), conclusion="failure"), print))
         self.assertEqual(github.writes[0][1]["inputs"]["head"], "1" * 40)
-        jobs.append({"name": "dependency-audit", "conclusion": "failure"})
-        github = RepairGitHub(jobs)
+        github = RepairGitHub([{"name": "dependency-audit", "conclusion": "failure",
+                                "steps": [{"name": "Scan locked dependencies", "conclusion": "failure"}]}])
         self.assertFalse(queue_repair(github, config, pr(1), BASE, run(pr(1), conclusion="failure"), print))
         self.assertFalse(github.writes)
+
+    def test_repair_picks_the_first_matching_rule_when_several_jobs_fail(self):
+        class RepairGitHub(FakeGitHub):
+            def __init__(self, jobs):
+                super().__init__([])
+                self.jobs = jobs
+
+            def pages(self, path, **query):
+                if path.endswith("/jobs"):
+                    return iter(self.jobs)
+                if path == "actions/workflows/checks.yml/runs" and query.get("event") == "push":
+                    return iter([{"head_sha": BASE, "conclusion": "success"}])
+                return iter([])
+
+        config = {**CONFIG, "repair": {
+            "workflow": "repair.yml",
+            "rules": [{"job": "compatibility", "step": "dependency API regression",
+                       "paths": "src/client.ts", "diagnosis": "The locked API moved."}],
+        }}
+        jobs = [
+            {"name": "dependency-audit", "conclusion": "failure",
+             "steps": [{"name": "Scan locked dependencies", "conclusion": "failure"}]},
+            {"name": "compatibility", "conclusion": "failure",
+             "steps": [{"name": "dependency API regression", "conclusion": "failure"}]},
+        ]
+        github = RepairGitHub(jobs)
+        self.assertTrue(queue_repair(github, config, pr(1), BASE, run(pr(1), conclusion="failure"), print))
+        self.assertEqual(github.writes[0][1]["inputs"]["paths"], "src/client.ts")
 
     def test_invalid_configuration_fails(self):
         with self.assertRaises(ValueError):
