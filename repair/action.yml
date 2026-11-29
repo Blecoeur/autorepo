@@ -79,6 +79,8 @@ runs:
       working-directory: ${{ github.workspace }}/autorepo-candidate
       env:
         MISTRAL_API_KEY: ${{ inputs.api-key }}
+        GH_TOKEN: ${{ github.token }}
+        GITHUB_TOKEN: ${{ github.token }}
         PROMPT_FILE: ${{ steps.prepare.outputs.prompt-file }}
         ARGS_FILE: ${{ steps.prepare.outputs.args-file }}
         EXPORT_DIR: ${{ runner.temp }}/autorepo-vibe-export
