@@ -63,6 +63,8 @@ runs with the dedicated Mistral API key and ordinary runner network access:
 the prompt blocklist is guidance, not isolation, so treat the patch as
 untrusted and keep the job unprivileged. The CLI cost setting is indicative.
 
+GitHub access inside the repair job: headless runners cannot complete the connector OAuth flow, so the action passes the job's read-only `github.token` to Vibe as `GH_TOKEN`/`GITHUB_TOKEN` for authenticated `gh`/API fallback. To make the Mistral `github` connector itself functional, install the Mistral GitHub App (`https://github.com/apps/mistralai/installations/new`) on the target repositories, connect GitHub in the Mistral console, and use a `MISTRAL_API_KEY` with personal (not shared-only) connector access.
+
 ## Maintenance release drafts
 
 The optional `release` composite action creates a GitHub release draft for
