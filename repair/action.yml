@@ -91,6 +91,7 @@ runs:
           --prompt-file "$PROMPT_FILE" --output-dir "$EXPORT_DIR" "${VIBE_ARGS[@]}"
     - name: Check the repair diff and publish the artifact
       id: propose
+      if: ${{ steps.prepare.outcome == 'success' }}
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
