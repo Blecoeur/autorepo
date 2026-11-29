@@ -2,4 +2,4 @@
 name = "autorepo-vibe"
 version = "0.0.0"
 requires-python = ">=3.12"
-dependencies = ["mistral-vibe==3.1.2"]
+dependencies = ["mistral-vibe==3.1.5"]
