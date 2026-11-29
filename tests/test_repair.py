@@ -85,6 +85,20 @@ class RepairRequestTests(unittest.TestCase):
         self.assertIn("GitHub Actions run 42", prompt)
         self.assertIn("renamed the exported helper", prompt)
         self.assertIn("Dependency changes:", prompt)
+        self.assertIn("Do not fetch anything over the network", prompt)
+        self.assertIn("Do not read the lockfile", prompt)
+
+    def test_prompt_carries_the_full_dependency_diff_up_to_the_budget(self):
+        client = FakeGitHub(self.policy)
+        client.request = lambda endpoint: ({"content": base64.b64encode(json.dumps(self.policy).encode()).decode()}
+                                           if endpoint.startswith("contents/.github/autorepo-repair.json")
+                                           else {"behind_by": 0, "ahead_by": 2,
+                                                 "files": [{"filename": "package.json",
+                                                            "patch": "x" * 70_000}]})
+        env = {"REPAIR_PATHS": "", "REPAIR_DIAGNOSIS": "The upgrade renamed the exported helper."}
+        prompt = build_prompt(client, env, "base", "head", 42, self.policy)
+        self.assertIn("x" * 60_000, prompt)
+        self.assertNotIn("x" * 60_001, prompt)
 
     def test_hints_and_diagnosis_are_validated(self):
         client = FakeGitHub(self.policy)
