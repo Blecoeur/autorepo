@@ -88,6 +88,21 @@ class RepairRequestTests(unittest.TestCase):
         self.assertIn("Do not fetch anything over the network", prompt)
         self.assertIn("Do not read the lockfile", prompt)
 
+    def test_prompt_states_the_time_and_price_budget(self):
+        client = FakeGitHub(self.policy)
+        client.request = lambda endpoint: ({"content": base64.b64encode(json.dumps(self.policy).encode()).decode()}
+                                           if endpoint.startswith("contents/.github/autorepo-repair.json")
+                                           else {"behind_by": 0, "ahead_by": 2,
+                                                 "files": [{"filename": "package.json",
+                                                            "patch": "+\"x\": \"1\""}]})
+        env = {"REPAIR_PATHS": "", "REPAIR_DIAGNOSIS": "The upgrade renamed the exported helper."}
+        prompt = build_prompt(client, env, "base", "head", 42, self.policy)
+        self.assertIn("about 5 minutes or $0.5 of model usage", prompt)
+        self.assertIn("the diff at that point is still collected", prompt)
+        uncapped = {**self.policy, "timeout_seconds": 0}
+        prompt = build_prompt(client, env, "base", "head", 42, uncapped)
+        self.assertIn("the runner's job limit or $0.5", prompt)
+
     def test_prompt_carries_the_full_dependency_diff_up_to_the_budget(self):
         client = FakeGitHub(self.policy)
         client.request = lambda endpoint: ({"content": base64.b64encode(json.dumps(self.policy).encode()).decode()}
