@@ -122,7 +122,7 @@ def build_prompt(client, env, base, head, run_id, policy):
     if len(hints) > 8 or not all(SAFE_PATH.fullmatch(p) and not blocked(p, policy) for p in hints):
         raise ValueError("Select up to eight non-blocked repair paths as hints")
     diagnosis = env["REPAIR_DIAGNOSIS"]
-    if not 10 <= len(diagnosis) <= 1400 or SECRETS.search(diagnosis):
+    if not 10 <= len(diagnosis) <= 4000 or SECRETS.search(diagnosis):
         raise ValueError("Enter a concise diagnosis with credential values removed")
     comparison = client.request(f"compare/{base}...{head}?per_page=1")
     if comparison["behind_by"] or not comparison["ahead_by"]:

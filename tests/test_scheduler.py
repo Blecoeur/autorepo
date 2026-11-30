@@ -439,3 +439,42 @@ class RepairRetryTests(unittest.TestCase):
         config["repair"]["max_attempts"] = "2"
         with self.assertRaises(ValueError):
             policy({**CONFIG, "repair": config["repair"]})
+
+
+class RepairRuleMergeTests(unittest.TestCase):
+    def test_all_matching_rules_merge_into_one_dispatch(self):
+        class MergeGitHub(FakeGitHub):
+            def __init__(self, jobs):
+                super().__init__([])
+                self.jobs = jobs
+
+            def pages(self, path, **query):
+                if path.endswith("/jobs"):
+                    return iter(self.jobs)
+                if path == "actions/workflows/checks.yml/runs" and query.get("event") == "push":
+                    return iter([{"head_sha": BASE, "conclusion": "success"}])
+                return iter([])
+
+        config = {**CONFIG, "repair": {
+            "workflow": "repair.yml",
+            "rules": [
+                {"job": "dependency-audit", "step": "Scan locked dependencies",
+                 "paths": "package.json pnpm-lock.yaml", "diagnosis": "Audit regression."},
+                {"job": "compatibility", "step": "Run pnpm build",
+                 "paths": "packages package.json pnpm-lock.yaml", "diagnosis": "Build regression."},
+                {"job": "compatibility", "step": "Run pnpm test",
+                 "paths": "packages", "diagnosis": "Test regression."},
+            ],
+        }}
+        jobs = [
+            {"name": "dependency-audit", "conclusion": "failure",
+             "steps": [{"name": "Scan locked dependencies", "conclusion": "failure"}]},
+            {"name": "compatibility", "conclusion": "failure",
+             "steps": [{"name": "Run pnpm build", "conclusion": "failure"}]},
+        ]
+        github = MergeGitHub(jobs)
+        self.assertTrue(queue_repair(github, config, pr(1), BASE,
+                                    run(pr(1), conclusion="failure"), print))
+        inputs = github.writes[0][1]["inputs"]
+        self.assertEqual(inputs["paths"], "package.json pnpm-lock.yaml packages")
+        self.assertEqual(inputs["diagnosis"], "1. Audit regression.\n2. Build regression.")
