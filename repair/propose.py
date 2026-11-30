@@ -20,7 +20,7 @@ SECRETS = re.compile(
 )
 SAFE_PATH = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._/-]*")
 BUDGETS = {"max_attempts": 2, "max_tokens": 1_048_576,
-           "timeout_seconds": 3600, "budget_cents": 300}
+           "timeout_seconds": 3600, "budget_cents": 2000}
 MANIFESTS = {"package.json", "pnpm-lock.yaml", "Cargo.toml", "go.mod", "pyproject.toml"}
 
 

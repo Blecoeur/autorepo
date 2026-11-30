@@ -76,6 +76,7 @@ runs:
         uv sync --locked --all-extras --dev
     - name: Run Mistral Vibe
       shell: bash
+      continue-on-error: true
       working-directory: ${{ github.workspace }}/autorepo-candidate
       env:
         MISTRAL_API_KEY: ${{ inputs.api-key }}
@@ -91,7 +92,6 @@ runs:
           --prompt-file "$PROMPT_FILE" --output-dir "$EXPORT_DIR" "${VIBE_ARGS[@]}"
     - name: Check the repair diff and publish the artifact
       id: propose
-      if: ${{ steps.prepare.outcome == 'success' }}
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
