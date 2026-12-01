@@ -347,3 +347,95 @@ class ReconcileTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RepairRetryTests(unittest.TestCase):
+    def config(self, **overrides):
+        return {**CONFIG, "repair": {
+            "workflow": "repair.yml", "max_attempts": 2,
+            "rules": [{"job": "compatibility", "step": "dependency API regression",
+                       "paths": "src/client.ts", "diagnosis": "The locked API moved."}],
+            **overrides,
+        }}
+
+    def github(self, repair_runs=(), proposal_runs=()):
+        class RetryGitHub(FakeGitHub):
+            def __init__(self):
+                super().__init__([])
+                self.jobs = [{"name": "compatibility", "conclusion": "failure", "steps": [
+                    {"name": "dependency API regression", "conclusion": "failure"}]}]
+                self.repair_runs = repair_runs
+                self.proposal_runs = proposal_runs
+
+            def pages(self, path, **query):
+                if path.endswith("/jobs"):
+                    return iter(self.jobs)
+                if path == "actions/workflows/repair.yml/runs":
+                    return (item for item in self.repair_runs
+                            if query.get("status", item["status"]) == item["status"]
+                            and query.get("head_sha", item["head_sha"]) == item["head_sha"])
+                if path == "actions/workflows/checks.yml/runs" and query.get("event") == "push":
+                    return iter([{"head_sha": BASE, "conclusion": "success"}])
+                if path == "actions/workflows/checks.yml/runs" and query.get("branch") == "autorepo/repair-pr-1":
+                    return iter(self.proposal_runs)
+                return iter([])
+
+        return RetryGitHub()
+
+    def repair_run(self, attempts=1, updated="2026-01-01T00:00:00Z"):
+        head = "1" * 40
+        return {"display_title": f"Autorepo repair #1 {head} {BASE}", "head_sha": BASE,
+                "status": "completed", "conclusion": "failure", "run_attempt": attempts,
+                "created_at": updated, "updated_at": updated}
+
+    def proposal_run(self, status="completed", conclusion="failure"):
+        return {"head_branch": "autorepo/repair-pr-1", "status": status, "conclusion": conclusion,
+                "created_at": "2026-01-23T00:00:00Z", "updated_at": "2026-01-23T00:00:00Z"}
+
+    def test_repair_retries_when_the_proposal_pr_ci_fails(self):
+        github = self.github([self.repair_run()], [self.proposal_run()])
+        self.assertTrue(queue_repair(github, self.config(), pr(1), BASE,
+                                     run(pr(1), conclusion="failure"), print))
+        self.assertEqual(len(github.writes), 1)
+
+    def test_repair_parks_while_the_proposal_pr_ci_runs(self):
+        github = self.github([self.repair_run()], [self.proposal_run(status="in_progress", conclusion=None)])
+        self.assertFalse(queue_repair(github, self.config(), pr(1), BASE,
+                                      run(pr(1), conclusion="failure"), print))
+        self.assertFalse(github.writes)
+
+    def test_repair_parks_on_a_green_proposal_pr(self):
+        github = self.github([self.repair_run()], [self.proposal_run(conclusion="success")])
+        self.assertFalse(queue_repair(github, self.config(), pr(1), BASE,
+                                      run(pr(1), conclusion="failure"), print))
+        self.assertFalse(github.writes)
+
+    def test_repair_budget_is_exhausted_after_max_attempts(self):
+        messages = []
+        github = self.github([self.repair_run(attempts=2)], [self.proposal_run()])
+        self.assertFalse(queue_repair(github, self.config(), pr(1), BASE,
+                                      run(pr(1), conclusion="failure"), messages.append))
+        self.assertFalse(github.writes)
+        self.assertIn("repair attempt budget exhausted", "\n".join(messages))
+
+    def test_repair_waits_for_the_backoff_after_an_attempt(self):
+        recent = datetime.now(timezone.utc).isoformat()
+        github = self.github([self.repair_run(updated=recent)], [])
+        self.assertFalse(queue_repair(github, self.config(), pr(1), BASE,
+                                      run(pr(1), conclusion="failure"), print))
+        self.assertFalse(github.writes)
+
+    def test_repair_max_attempts_defaults_to_one(self):
+        config = self.config()
+        del config["repair"]["max_attempts"]
+        github = self.github([self.repair_run()], [self.proposal_run()])
+        self.assertFalse(queue_repair(github, config, pr(1), BASE,
+                                      run(pr(1), conclusion="failure"), print))
+        self.assertFalse(github.writes)
+
+    def test_repair_max_attempts_is_validated(self):
+        self.assertTrue(policy({**CONFIG, "repair": self.config()["repair"]}))
+        config = self.config()
+        config["repair"]["max_attempts"] = "2"
+        with self.assertRaises(ValueError):
+            policy({**CONFIG, "repair": config["repair"]})

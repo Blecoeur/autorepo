@@ -118,7 +118,7 @@ def policy(source):
             raise ValueError("Only recognized dependency lockfiles are eligible for auto-merge")
     if "repair" in source:
         repair = source["repair"]
-        if not isinstance(repair, dict) or repair.keys() != {"workflow", "rules"}:
+        if not isinstance(repair, dict) or repair.keys() - {"max_attempts"} != {"workflow", "rules"}:
             raise ValueError("Invalid scheduler repair policy")
         if not isinstance(repair["workflow"], str) or not re.fullmatch(r"[\w.-]+\.ya?ml", repair["workflow"]):
             raise ValueError("Invalid repair workflow filename")
@@ -130,6 +130,9 @@ def policy(source):
             if any(not isinstance(rule[key], str) or not rule[key].strip()
                    for key in ("job", "step", "paths", "diagnosis")):
                 raise ValueError("Repair rule inputs must be non-empty strings")
+        if "max_attempts" in repair and (type(repair["max_attempts"]) is not int
+                                          or not 1 <= repair["max_attempts"] <= 5):
+            raise ValueError("Invalid repair max_attempts")
     return source
 
 
@@ -378,11 +381,27 @@ def queue_repair(client, config, pr, base, validation, report):
     head = pr["head"]["sha"]
     prefix = f"Autorepo repair #{pr['number']} {head} {base}"
     path = f"actions/workflows/{repair['workflow']}"
-    existing = any(run["display_title"] == prefix for run in client.pages(
+    prior = [run for run in client.pages(
         f"{path}/runs", key="workflow_runs", branch=config["branch"], event="workflow_dispatch", head_sha=base
-    ))
-    if existing:
+    ) if run["display_title"] == prefix]
+    attempts = sum(max(1, run.get("run_attempt", 1)) for run in prior)
+    if any(run["status"] in ("in_progress", "queued", "waiting", "requested", "pending")
+           for run in prior):
         return False
+    if attempts >= repair.get("max_attempts", 1):
+        report(f"PR #{pr['number']}: repair attempt budget exhausted.")
+        return False
+    if prior:
+        proposal = f"autorepo/repair-pr-{pr['number']}"
+        proposals = [run for run in client.pages(f"actions/workflows/{config['validation_workflow']}/runs",
+                                                key="workflow_runs", branch=proposal)
+                     if run.get("head_branch") == proposal]
+        if any(run["status"] != "completed" for run in proposals):
+            return False
+        if proposals and max(proposals, key=lambda item: item["created_at"])["conclusion"] == "success":
+            return False
+        if status_age(max(prior, key=lambda item: item["created_at"])) < config["retry_minutes"]:
+            return False
     try:
         client.request(f"{path}/dispatches", {"ref": config["branch"], "inputs": {
             "pr": str(pr["number"]), "head": head, "validation_run": str(validation["id"]),
