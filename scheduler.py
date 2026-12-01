@@ -367,11 +367,14 @@ def queue_repair(client, config, pr, base, validation, report):
     failed = [(job, {step["name"] for step in job.get("steps") or [] if step["conclusion"] == "failure"})
               for job in client.pages(f"actions/runs/{validation['id']}/jobs", key="jobs")
               if job["conclusion"] == "failure"]
-    match = next(((job, rule) for rule in repair["rules"] for job, steps in failed
-                  if rule["job"] == job["name"] and steps == {rule["step"]}), None)
-    if match is None:
+    matches = [(job, rule) for rule in repair["rules"] for job, steps in failed
+               if rule["job"] == job["name"] and steps == {rule["step"]}]
+    if not matches:
         return False
-    job, rule = match
+    paths = " ".join(dict.fromkeys(
+        part for _, rule in matches for part in rule["paths"].split()))
+    diagnosis = "\n".join(f"{index}. {rule['diagnosis']}"
+                          for index, (_, rule) in enumerate(matches, start=1))
     baseline = next((run for run in client.pages(
         f"actions/workflows/{config['validation_workflow']}/runs",
         key="workflow_runs", branch=config["branch"], event="push", head_sha=base)
@@ -405,7 +408,7 @@ def queue_repair(client, config, pr, base, validation, report):
     try:
         client.request(f"{path}/dispatches", {"ref": config["branch"], "inputs": {
             "pr": str(pr["number"]), "head": head, "validation_run": str(validation["id"]),
-            "paths": rule["paths"], "diagnosis": rule["diagnosis"], "confirmed": "true",
+            "paths": paths, "diagnosis": diagnosis, "confirmed": "true",
         }})
     except HTTPError as error:
         if error.code not in (403, 404, 422):
