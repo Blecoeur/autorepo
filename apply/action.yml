@@ -1,0 +1,49 @@
+name: Apply an Autorepo repair in place
+description: >-
+  Push a validated repair patch onto the original Dependabot PR branch (no
+  separate repair PR). The PR keeps its dependabot[bot] author and merges
+  through the ordinary auto-merge path once CI passes on the new head.
+inputs:
+  pr:
+    description: Dependabot pull request number
+    required: true
+  head:
+    description: Exact failed Dependabot head SHA
+    required: true
+  validation-run:
+    description: Failed Autorepo validation run ID
+    required: true
+  artifact-path:
+    description: Directory containing repair.patch and provenance.json (from the repair action)
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Verify provenance and the patch artifact
+      id: verify
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPAIR_PR: ${{ inputs.pr }}
+        REPAIR_HEAD: ${{ inputs.head }}
+        VALIDATION_RUN: ${{ inputs.validation-run }}
+        REPAIR_ARTIFACT: ${{ inputs.artifact-path }}
+      run: |
+        python3 "$GITHUB_ACTION_PATH/apply.py" --verify
+    - name: Check out the verified PR head (never executed, credentials off)
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        ref: ${{ inputs.head }}
+        path: autorepo-candidate
+        persist-credentials: false
+    - name: Apply the patch and push it onto the original PR branch
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPAIR_PR: ${{ inputs.pr }}
+        REPAIR_HEAD: ${{ inputs.head }}
+        VALIDATION_RUN: ${{ inputs.validation-run }}
+        REPAIR_ARTIFACT: ${{ inputs.artifact-path }}
+        REPAIR_CHECKOUT: ${{ github.workspace }}/autorepo-candidate
+      run: |
+        python3 "$GITHUB_ACTION_PATH/apply.py" --apply

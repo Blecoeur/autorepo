@@ -1,4 +1,7 @@
+import base64
+import json
 import unittest
+from urllib.error import HTTPError
 from datetime import datetime, timezone
 from unittest.mock import patch
 
@@ -358,14 +361,13 @@ class RepairRetryTests(unittest.TestCase):
             **overrides,
         }}
 
-    def github(self, repair_runs=(), proposal_runs=()):
+    def github(self, repair_runs=()):
         class RetryGitHub(FakeGitHub):
             def __init__(self):
                 super().__init__([])
                 self.jobs = [{"name": "compatibility", "conclusion": "failure", "steps": [
                     {"name": "dependency API regression", "conclusion": "failure"}]}]
                 self.repair_runs = repair_runs
-                self.proposal_runs = proposal_runs
 
             def pages(self, path, **query):
                 if path.endswith("/jobs"):
@@ -376,8 +378,6 @@ class RepairRetryTests(unittest.TestCase):
                             and query.get("head_sha", item["head_sha"]) == item["head_sha"])
                 if path == "actions/workflows/checks.yml/runs" and query.get("event") == "push":
                     return iter([{"head_sha": BASE, "conclusion": "success"}])
-                if path == "actions/workflows/checks.yml/runs" and query.get("branch") == "autorepo/repair-pr-1":
-                    return iter(self.proposal_runs)
                 return iter([])
 
         return RetryGitHub()
@@ -388,31 +388,25 @@ class RepairRetryTests(unittest.TestCase):
                 "status": "completed", "conclusion": "failure", "run_attempt": attempts,
                 "created_at": updated, "updated_at": updated}
 
-    def proposal_run(self, status="completed", conclusion="failure"):
-        return {"head_branch": "autorepo/repair-pr-1", "status": status, "conclusion": conclusion,
-                "created_at": "2026-01-23T00:00:00Z", "updated_at": "2026-01-23T00:00:00Z"}
-
-    def test_repair_retries_when_the_proposal_pr_ci_fails(self):
-        github = self.github([self.repair_run()], [self.proposal_run()])
+    def test_repair_retries_after_a_failed_attempt_once_the_backoff_elapsed(self):
+        # In-place repair: no proposal branch exists anymore, so a failed
+        # attempt only waits out the backoff before the next dispatch.
+        github = self.github([self.repair_run()])
         self.assertTrue(queue_repair(github, self.config(), pr(1), BASE,
                                      run(pr(1), conclusion="failure"), print))
         self.assertEqual(len(github.writes), 1)
 
-    def test_repair_parks_while_the_proposal_pr_ci_runs(self):
-        github = self.github([self.repair_run()], [self.proposal_run(status="in_progress", conclusion=None)])
-        self.assertFalse(queue_repair(github, self.config(), pr(1), BASE,
-                                      run(pr(1), conclusion="failure"), print))
-        self.assertFalse(github.writes)
-
-    def test_repair_parks_on_a_green_proposal_pr(self):
-        github = self.github([self.repair_run()], [self.proposal_run(conclusion="success")])
+    def test_repair_parks_while_a_repair_run_is_in_progress(self):
+        running = self.repair_run()
+        running["status"] = "in_progress"
+        github = self.github([running])
         self.assertFalse(queue_repair(github, self.config(), pr(1), BASE,
                                       run(pr(1), conclusion="failure"), print))
         self.assertFalse(github.writes)
 
     def test_repair_budget_is_exhausted_after_max_attempts(self):
         messages = []
-        github = self.github([self.repair_run(attempts=2)], [self.proposal_run()])
+        github = self.github([self.repair_run(attempts=2)])
         self.assertFalse(queue_repair(github, self.config(), pr(1), BASE,
                                       run(pr(1), conclusion="failure"), messages.append))
         self.assertFalse(github.writes)
@@ -420,7 +414,7 @@ class RepairRetryTests(unittest.TestCase):
 
     def test_repair_waits_for_the_backoff_after_an_attempt(self):
         recent = datetime.now(timezone.utc).isoformat()
-        github = self.github([self.repair_run(updated=recent)], [])
+        github = self.github([self.repair_run(updated=recent)])
         self.assertFalse(queue_repair(github, self.config(), pr(1), BASE,
                                       run(pr(1), conclusion="failure"), print))
         self.assertFalse(github.writes)
@@ -428,7 +422,7 @@ class RepairRetryTests(unittest.TestCase):
     def test_repair_max_attempts_defaults_to_one(self):
         config = self.config()
         del config["repair"]["max_attempts"]
-        github = self.github([self.repair_run()], [self.proposal_run()])
+        github = self.github([self.repair_run()])
         self.assertFalse(queue_repair(github, config, pr(1), BASE,
                                       run(pr(1), conclusion="failure"), print))
         self.assertFalse(github.writes)
@@ -478,3 +472,87 @@ class RepairRuleMergeTests(unittest.TestCase):
         inputs = github.writes[0][1]["inputs"]
         self.assertEqual(inputs["paths"], "package.json pnpm-lock.yaml packages")
         self.assertEqual(inputs["diagnosis"], "1. Audit regression.\n2. Build regression.")
+
+
+class AutoMergePolicyTests(unittest.TestCase):
+    def config(self):
+        return {**CONFIG, "merge": {"method": "squash", "required_checks": ["CI"],
+                                    "lockfiles": ["go.sum"]}}
+
+    def github(self, files, commits, repair_policy=None):
+        class MergeGitHub(FakeGitHub):
+            def __init__(self):
+                candidate = pr(1)
+                candidate["base"]["sha"] = BASE
+                super().__init__([candidate])
+
+            def pages(self, path, **query):
+                if path == "pulls/1/files":
+                    return iter(files)
+                if path == "pulls/1/commits":
+                    return iter(commits)
+                if path == "actions/workflows/checks.yml/runs" and query.get("event") == "push":
+                    return iter([{"head_sha": BASE, "conclusion": "success"}])
+                return iter([])
+
+            def request(self, path, body=None, **kwargs):
+                if path.startswith("contents/.github/autorepo-repair.json"):
+                    if repair_policy is None:
+                        raise HTTPError("404", 404, "Not Found", None, None)
+                    content = base64.b64encode(json.dumps(repair_policy).encode()).decode()
+                    return {"content": content}
+                if path == "pulls/1/merge":
+                    self.writes.append((path, body))
+                    return {"merged": True}
+                return super().request(path, body, **kwargs)
+
+        return MergeGitHub()
+
+    class protection:
+        def request(self, path):
+            return {"required_status_checks": {"strict": True,
+                                                "checks": [{"context": "CI", "app_id": 15368}]},
+                    "enforce_admins": {"enabled": True},
+                    "allow_force_pushes": {"enabled": False},
+                    "allow_deletions": {"enabled": False}}
+
+    def commit(self, author_id):
+        return {"author": {"id": author_id}, "commit": {"verification": {"verified": True}}}
+
+    def file(self, name):
+        return {"filename": name, "status": "modified"}
+
+    def merged_pr(self, group="production-patch-a1b2c3d4"):
+        candidate = pr(1, group=group)
+        candidate["base"]["sha"] = BASE
+        return candidate
+
+    def test_major_or_ungrouped_pr_merges_when_green(self):
+        # Majors are not a supervised-only class anymore: rank None (ungrouped,
+        # e.g. a semver-major branch) still auto-merges on green CI.
+        github = self.github([self.file("go.sum")], [self.commit(BOT_ID)])
+        state = auto_merge(github, self.protection(), self.config(), self.merged_pr(), BASE, None)
+        self.assertEqual(state, "merged")
+
+    def test_in_place_repair_merges_when_green_and_paths_are_allowed(self):
+        policy = {"enabled": True, "blocked_paths": [".github/**", "**/*.test.*"]}
+        github = self.github([self.file("go.sum"), self.file("src/client.ts")],
+                             [self.commit(BOT_ID), self.commit(ACTIONS_BOT_ID)], repair_policy=policy)
+        state = auto_merge(github, self.protection(), self.config(), self.merged_pr(), BASE, 4)
+        self.assertEqual(state, "merged")
+
+    def test_repair_touching_a_blocked_path_stays_supervised(self):
+        policy = {"enabled": True, "blocked_paths": [".github/**"]}
+        github = self.github([self.file("go.sum"), self.file(".github/workflows/ci.yml")],
+                             [self.commit(BOT_ID), self.commit(ACTIONS_BOT_ID)], repair_policy=policy)
+        state = auto_merge(github, self.protection(), self.config(), self.merged_pr(), BASE, 4)
+        self.assertIn("outside the approved surface", state)
+        self.assertFalse(github.writes)
+
+    def test_app_changes_without_the_apply_bot_commit_are_blocked(self):
+        policy = {"enabled": True, "blocked_paths": [".github/**"]}
+        github = self.github([self.file("go.sum"), self.file("src/client.ts")],
+                             [self.commit(BOT_ID)], repair_policy=policy)
+        state = auto_merge(github, self.protection(), self.config(), self.merged_pr(), BASE, 4)
+        self.assertIn("trusted apply-bot commit", state)
+        self.assertFalse(github.writes)
