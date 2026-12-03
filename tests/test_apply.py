@@ -1,0 +1,80 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from apply.apply import check_patch_paths, verify_artifact
+
+POLICY = {"enabled": True, "allow_bash": True, "blocked_paths": [".github/**", "**/*.test.*"],
+          "max_attempts": 2, "max_tokens": 1000, "timeout_seconds": 900, "budget_cents": 300}
+
+PATCH = """diff --git a/src/app.ts b/src/app.ts
+--- a/src/app.ts
++++ b/src/app.ts
+@@ -1 +1 @@
+-old
++new
+diff --git a/go.sum b/go.sum
+--- a/go.sum
++++ b/go.sum
+@@ -1 +1 @@
+-x
++y
+"""
+
+
+class ApplyArtifactTests(unittest.TestCase):
+    def artifact(self, tmp, patch=PATCH, provenance=None):
+        root = Path(tmp)
+        (root / "repair.patch").write_text(patch)
+        (root / "provenance.json").write_text(json.dumps(provenance or {
+            "pr": 7, "head": "a" * 40, "validation_run": 99, "base": "b" * 40, "attempt": 1,
+        }))
+        return root
+
+    def test_verify_artifact_accepts_a_matching_provenance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.artifact(tmp)
+            path = verify_artifact({"REPAIR_ARTIFACT": str(root)}, 7, "a" * 40, "99")
+            self.assertEqual(path, root / "repair.patch")
+
+    def test_verify_artifact_rejects_mismatched_provenance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.artifact(tmp)
+            with self.assertRaisesRegex(ValueError, "provenance"):
+                verify_artifact({"REPAIR_ARTIFACT": str(root)}, 8, "a" * 40, "99")
+
+    def test_verify_artifact_rejects_credential_looking_patch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.artifact(tmp, patch=PATCH + "+ghp_abcdefghijklmnopqrstuvwxyz\n")
+            with self.assertRaisesRegex(ValueError, "credential"):
+                verify_artifact({"REPAIR_ARTIFACT": str(root)}, 7, "a" * 40, "99")
+
+    def test_check_patch_paths_lists_changed_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.artifact(tmp)
+            self.assertEqual(check_patch_paths(root / "repair.patch", POLICY),
+                             ["src/app.ts", "go.sum"])
+
+    def test_check_patch_paths_rejects_blocked_paths(self):
+        patch = PATCH + "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -1 +1 @@\n-a\n+b\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.artifact(tmp, patch=patch)
+            with self.assertRaisesRegex(ValueError, "blocked or unsafe"):
+                check_patch_paths(root / "repair.patch", POLICY)
+
+    def test_check_patch_paths_rejects_binary_and_empty_patches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = ("diff --git a/logo.png b/logo.png\nnew file mode 100644\n"
+                      "index 0000000..1111111\nBinary files /dev/null and b/logo.png differ\n")
+            root = self.artifact(tmp, patch=binary)
+            with self.assertRaisesRegex(ValueError, "Binary"):
+                check_patch_paths(root / "repair.patch", POLICY)
+        with tempfile.TemporaryDirectory() as tmp2:
+            root2 = self.artifact(tmp2, patch="---\n")
+            with self.assertRaisesRegex(ValueError, "parsable"):
+                check_patch_paths(root2 / "repair.patch", POLICY)
+
+
+if __name__ == "__main__":
+    unittest.main()

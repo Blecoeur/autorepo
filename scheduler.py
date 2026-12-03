@@ -2,6 +2,7 @@
 import base64
 from collections import defaultdict
 from datetime import datetime, timezone
+from fnmatch import fnmatchcase
 import hashlib
 import json
 import os
@@ -305,10 +306,27 @@ def publish_report(client, number, lines):
         client.request(path, {"body": body})
 
 
+def repair_policy(client, base):
+    """Trusted in-place repair policy (blocked paths) from the base, or None."""
+    try:
+        data = client.request(f"contents/.github/autorepo-repair.json?ref={base}")
+    except HTTPError as error:
+        if error.code in {401, 403, 404}:
+            return None
+        raise
+    return json.loads(base64.b64decode(data["content"]))
+
+
 def auto_merge(client, protection_client, config, pr, base, rank):
-    """GitHub enforces strict required checks at the moment it accepts the merge."""
+    """GitHub enforces strict required checks at the moment it accepts the merge.
+
+    Any eligible managed PR may merge when green — patch, minor, security AND
+    major updates are not a supervised-only class. Application-file changes
+    are accepted only when they come from an in-place repair pushed by the
+    trusted apply bot and touch no blocked path.
+    """
     merge = config.get("merge")
-    if not merge or rank not in (4, 5, 6):
+    if not merge:
         return "ready for supervised review"
     branch = quote(config["branch"], safe="")
     try:
@@ -333,15 +351,24 @@ def auto_merge(client, protection_client, config, pr, base, rank):
         return "automatic merge blocked: the current base has no successful CI baseline"
     number, head = pr["number"], pr["head"]["sha"]
     files = list(client.pages(f"pulls/{number}/files"))
-    if (not files or len(files) >= 3000 or any(f["status"] != "modified" or
-            f["filename"] not in merge["lockfiles"] for f in files)):
+    if not files or len(files) >= 3000 or any(f["status"] != "modified" for f in files):
         return "automatic merge blocked: changes extend beyond approved dependency lockfiles"
+    extra = [f["filename"] for f in files if f["filename"] not in merge["lockfiles"]]
     commits = list(client.pages(f"pulls/{number}/commits"))
     if (not commits or len(commits) >= 250 or any(
-        (c.get("author") or {}).get("id") != BOT_ID or not c["commit"]["verification"]["verified"]
+        (c.get("author") or {}).get("id") not in (BOT_ID, ACTIONS_BOT_ID)
+        or not c["commit"]["verification"]["verified"]
         for c in commits
     )):
-        return "automatic merge blocked: changes lack verified Dependabot commit provenance"
+        return "automatic merge blocked: changes lack verified commit provenance"
+    if extra:
+        # In-place repair: application fixes are mergeable only when pushed by
+        # the trusted apply bot and no blocked path is touched.
+        blocked_paths = (repair_policy(client, base) or {}).get("blocked_paths") or []
+        if not blocked_paths or any(fnmatchcase(name, pat) for name in extra for pat in blocked_paths):
+            return "automatic merge blocked: repair touches paths outside the approved surface"
+        if not any((c.get("author") or {}).get("id") == ACTIONS_BOT_ID for c in commits):
+            return "automatic merge blocked: application changes lack the trusted apply-bot commit"
     current = client.request(f"pulls/{number}")
     if (current["state"] != "open" or not eligible(current, client.repository, config["branch"])
             or current["head"]["sha"] != head or current["base"]["sha"] != base
@@ -394,17 +421,10 @@ def queue_repair(client, config, pr, base, validation, report):
     if attempts >= repair.get("max_attempts", 1):
         report(f"PR #{pr['number']}: repair attempt budget exhausted.")
         return False
-    if prior:
-        proposal = f"autorepo/repair-pr-{pr['number']}"
-        proposals = [run for run in client.pages(f"actions/workflows/{config['validation_workflow']}/runs",
-                                                key="workflow_runs", branch=proposal)
-                     if run.get("head_branch") == proposal]
-        if any(run["status"] != "completed" for run in proposals):
-            return False
-        if proposals and max(proposals, key=lambda item: item["created_at"])["conclusion"] == "success":
-            return False
-        if status_age(max(prior, key=lambda item: item["created_at"])) < config["retry_minutes"]:
-            return False
+    # In-place repair: the patch is pushed onto the original PR branch by the
+    # apply step, so there is no proposal branch to gate on — only the backoff.
+    if prior and status_age(max(prior, key=lambda item: item["created_at"])) < config["retry_minutes"]:
+        return False
     try:
         client.request(f"{path}/dispatches", {"ref": config["branch"], "inputs": {
             "pr": str(pr["number"]), "head": head, "validation_run": str(validation["id"]),
@@ -505,7 +525,7 @@ def _reconcile(client, config, alerts, report, protection_client=None):
             charged = sum(max(1, run.get("run_attempt", 1)) for run in history)
             if latest["conclusion"] not in {"cancelled", "timed_out", "startup_failure", "stale"}:
                 if queue_repair(client, config, pr, base, latest, report):
-                    report(f"{prefix}: dispatched an isolated compatibility repair for human review.")
+                    report(f"{prefix}: dispatched an in-place repair (the patch is pushed onto the original PR branch).")
                 else:
                     report(f"{prefix}: validation {latest['conclusion']}; inspect CI for the repair scope.")
                 continue

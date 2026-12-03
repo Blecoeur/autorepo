@@ -14,7 +14,7 @@ A validation result identifies the head, base, and advisory set. The scheduler c
 
 ## Merge policy
 
-Supervised review is the default. Optional auto-merge requires an approved lockfile-only patch/minor version group, verified Dependabot commits, a successful baseline run on the current base, and classic branch protection with strict required GitHub Actions checks, enforced admins, and disabled force pushes and deletion. The optional `protection-token` lets a scoped App read that branch protection without giving the controller its administration credentials. For example:
+Supervised review is the default. Optional auto-merge requires verified commits (Dependabot, or the trusted apply bot for in-place repairs), a successful baseline run on the current base, and classic branch protection with strict required GitHub Actions checks, enforced admins, and disabled force pushes and deletion. Patch, minor, security AND major updates are all eligible — semver majors are not a supervised-only class. Lockfile-only PRs always qualify; PRs with application-file changes qualify only when those changes come from an in-place repair (a verified `github-actions[bot]` commit) and touch no path in `.github/autorepo-repair.json`'s `blocked_paths`. The optional `protection-token` lets a scoped App read that branch protection without giving the controller its administration credentials. For example:
 
 ```json
 "merge": {
@@ -56,12 +56,17 @@ Renames are checked as a deletion and an addition. The artifact records the
 PR, validation run, head, base, attempt, and the usage reported by the Vibe
 run.
 
-The consuming workflow uploads the patch for human approval. A maintainer can
-apply the reviewed patch to a separate branch and open a PR for independent
-project CI. The repair job receives read-only GitHub permissions, and Vibe
-runs with the dedicated Mistral API key and ordinary runner network access:
-the prompt blocklist is guidance, not isolation, so treat the patch as
-untrusted and keep the job unprivileged. The CLI cost setting is indicative.
+The consuming workflow then applies the patch **in place** with the
+`OWNER/autorepo/apply@COMMIT_SHA` composite action: it re-verifies provenance
+(open Dependabot PR, exact head, failed validation run), re-checks the patch
+against `blocked_paths`, pushes it onto the PR's own head branch, and comments
+on the PR. No separate repair PR is opened — the PR keeps its `dependabot[bot]`
+author, CI re-runs on the new head, and the ordinary merge policy applies. The
+repair (propose) job still receives read-only GitHub permissions; only the
+apply job gets `contents: write`. Vibe runs with the dedicated Mistral API key
+and ordinary runner network access: the prompt blocklist is guidance, not
+isolation, so treat the patch as untrusted and keep the propose job
+unprivileged. The CLI cost setting is indicative.
 
 GitHub access inside the repair job: headless runners cannot complete the connector OAuth flow, so the action passes the job's read-only `github.token` to Vibe as `GH_TOKEN`/`GITHUB_TOKEN` for authenticated `gh`/API fallback. To make the Mistral `github` connector itself functional, install the Mistral GitHub App (`https://github.com/apps/mistralai/installations/new`) on the target repositories, connect GitHub in the Mistral console, and use a `MISTRAL_API_KEY` with personal (not shared-only) connector access.
 
