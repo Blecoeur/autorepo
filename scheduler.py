@@ -126,11 +126,17 @@ def policy(source):
         if not isinstance(repair["rules"], list) or not repair["rules"]:
             raise ValueError("Configure explicit compatibility failure rules")
         for rule in repair["rules"]:
-            if not isinstance(rule, dict) or rule.keys() != {"job", "step", "paths", "diagnosis"}:
+            if (not isinstance(rule, dict)
+                    or not {"job", "step", "paths", "diagnosis"} <= set(rule)
+                    or not set(rule) <= {"job", "step", "paths", "diagnosis", "verify"}):
                 raise ValueError("Invalid scheduler repair rule")
             if any(not isinstance(rule[key], str) or not rule[key].strip()
                    for key in ("job", "step", "paths", "diagnosis")):
                 raise ValueError("Repair rule inputs must be non-empty strings")
+            if "verify" in rule and (not isinstance(rule["verify"], str)
+                                     or not rule["verify"].strip()
+                                     or len(rule["verify"]) > 300 or "\n" in rule["verify"]):
+                raise ValueError("Repair rule verify must be a single-line command of at most 300 chars")
         if "max_attempts" in repair and (type(repair["max_attempts"]) is not int
                                           or not 1 <= repair["max_attempts"] <= 5):
             raise ValueError("Invalid repair max_attempts")
@@ -402,6 +408,8 @@ def queue_repair(client, config, pr, base, validation, report):
         part for _, rule in matches for part in rule["paths"].split()))
     diagnosis = "\n".join(f"{index}. {rule['diagnosis']}"
                           for index, (_, rule) in enumerate(matches, start=1))
+    verify = "\n".join(dict.fromkeys(
+        rule["verify"] for _, rule in matches if rule.get("verify")))
     baseline = next((run for run in client.pages(
         f"actions/workflows/{config['validation_workflow']}/runs",
         key="workflow_runs", branch=config["branch"], event="push", head_sha=base)
@@ -428,7 +436,7 @@ def queue_repair(client, config, pr, base, validation, report):
     try:
         client.request(f"{path}/dispatches", {"ref": config["branch"], "inputs": {
             "pr": str(pr["number"]), "head": head, "validation_run": str(validation["id"]),
-            "paths": paths, "diagnosis": diagnosis, "confirmed": "true",
+            "paths": paths, "diagnosis": diagnosis, "verify": verify, "confirmed": "true",
         }})
     except HTTPError as error:
         if error.code not in (403, 404, 422):
