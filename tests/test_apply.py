@@ -78,3 +78,41 @@ class ApplyArtifactTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ApproveNewRunsTests(unittest.TestCase):
+    def test_pending_runs_on_the_new_head_are_approved(self):
+        from apply.apply import approve_new_runs
+        runs = [
+            {"id": 11, "conclusion": "action_required"},
+            {"id": 12, "conclusion": "action_required"},
+            {"id": 13, "conclusion": "success"},
+        ]
+        posted = []
+
+        class Fake:
+            def pages(self, path, **query):
+                assert path == "actions/runs"
+                assert query.get("branch") == "dependabot/npm/x" and query.get("head_sha") == "c" * 40
+                return iter(runs)
+
+            def request(self, path, body=None, **kwargs):
+                assert kwargs.get("method") == "POST"
+                posted.append(path)
+                return None
+
+        approved = approve_new_runs(Fake(), "dependabot/npm/x", "c" * 40, attempts=1)
+        self.assertEqual(approved, [11, 12])
+        self.assertEqual(posted, ["actions/runs/11/approve", "actions/runs/12/approve"])
+
+    def test_gives_up_quietly_when_no_run_waits(self):
+        from apply.apply import approve_new_runs
+
+        class Fake:
+            def pages(self, path, **query):
+                return iter([{"id": 14, "conclusion": "success"}])
+
+            def request(self, path, body=None, **kwargs):
+                raise AssertionError(path)
+
+        self.assertEqual(approve_new_runs(Fake(), "dependabot/npm/x", "c" * 40, attempts=2, delay=0), [])

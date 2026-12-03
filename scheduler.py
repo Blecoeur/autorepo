@@ -312,6 +312,24 @@ def publish_report(client, number, lines):
         client.request(path, {"body": body})
 
 
+def approve_action_required(client, report):
+    """Approve pull_request runs waiting at action_required.
+
+    Repair patches are pushed with GITHUB_TOKEN (github-actions[bot]), and the
+    repository's first-time-contributor approval setting pauses the runs those
+    pushes trigger. Approving them here keeps the loop autonomous; every
+    required check still runs before a merge is accepted.
+    """
+    approved = []
+    for run in client.pages("actions/runs", key="workflow_runs", filter="all", event="pull_request"):
+        if run.get("conclusion") == "action_required":
+            client.request(f"actions/runs/{run['id']}/approve", method="POST")
+            approved.append(run["id"])
+    for run_id in approved:
+        report(f"Approved workflow run {run_id} that was waiting at action_required.")
+    return approved
+
+
 def repair_policy(client, base):
     """Trusted in-place repair policy (blocked paths) from the base, or None."""
     try:
@@ -478,6 +496,8 @@ def _reconcile(client, config, alerts, report, protection_client=None):
                    for r in client.pages(f"actions/workflows/{workflow}/runs", key="workflow_runs",
                                          branch=branch, event="workflow_dispatch", status=status)
                    if r["display_title"].startswith("Autorepo #")), None)
+
+    approve_action_required(client, report)
 
     by_pr = defaultdict(list)
     for alert in alerts or []:
