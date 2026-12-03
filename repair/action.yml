@@ -24,6 +24,10 @@ inputs:
   confirmed:
     description: Maintainer confirmed a reproducible dependency incompatibility
     required: true
+  advisories:
+    description: Comma-separated GHSA IDs the update must resolve, for the audit self-check
+    required: false
+    default: ''
   repairable-jobs:
     description: Trusted names of CI jobs eligible for repair, one per line
     required: true
@@ -55,6 +59,19 @@ runs:
         ref: ${{ steps.request.outputs.head }}
         path: autorepo-candidate
         persist-credentials: false
+    - name: Fetch the validated base (for the audit self-check)
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        ref: ${{ github.sha }}
+        path: autorepo-base
+        persist-credentials: false
+    - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      with:
+        version: 10.26.0
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      with:
+        node-version: 26
+        package-manager-cache: false
     - name: Prepare the Vibe repair request
       id: prepare
       shell: bash
@@ -87,6 +104,7 @@ runs:
         MISTRAL_API_KEY: ${{ inputs.api-key }}
         GH_TOKEN: ${{ github.token }}
         GITHUB_TOKEN: ${{ github.token }}
+        ADVISORIES: ${{ inputs.advisories }}
         PROMPT_FILE: ${{ steps.prepare.outputs.prompt-file }}
         ARGS_FILE: ${{ steps.prepare.outputs.args-file }}
         EXPORT_DIR: ${{ runner.temp }}/autorepo-vibe-export
