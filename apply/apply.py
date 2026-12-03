@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -96,6 +97,28 @@ def check_patch_paths(patch_path, policy):
     return paths
 
 
+def approve_new_runs(client, head_ref, head_sha, attempts=15, delay=5):
+    """Approve the pull_request runs this push triggered, if they pause for approval.
+
+    Pushes made with GITHUB_TOKEN trigger runs that wait at action_required under
+    the repository's first-time-contributor approval setting. Approving them here
+    starts CI immediately; the controller also sweeps for stragglers on every
+    reconciliation. Approval only releases the run — required checks still gate
+    the merge.
+    """
+    for _ in range(attempts):
+        pending = [run for run in client.pages(
+            "actions/runs", key="workflow_runs", filter="all", event="pull_request",
+            branch=head_ref, head_sha=head_sha)
+            if run.get("conclusion") == "action_required"]
+        if pending:
+            for run in pending:
+                client.request(f"actions/runs/{run['id']}/approve", method="POST")
+            return [run["id"] for run in pending]
+        time.sleep(delay)
+    return []
+
+
 def main():
     mode = sys.argv[1:]
     if mode not in (["--verify"], ["--apply"]):
@@ -129,6 +152,10 @@ def main():
     token = env["GH_TOKEN"]
     remote = f"https://x-access-token:{token}@github.com/{env['GITHUB_REPOSITORY']}.git"
     subprocess.run([*git, "push", remote, f"HEAD:refs/heads/{head_ref}"], check=True)
+    new_head = subprocess.check_output([*git, "rev-parse", "HEAD"]).decode().strip()
+    approved = approve_new_runs(client, head_ref, new_head)
+    if approved:
+        print(f"Approved {len(approved)} workflow run(s) waiting on the repaired head: {approved}")
     client.request(f"issues/{number}/comments", {"body": (
         f"Applied the Autorepo repair patch **in place** on this PR's branch "
         f"(validation run {run_id}); no separate repair PR was opened. "

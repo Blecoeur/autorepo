@@ -582,3 +582,43 @@ class AutoMergePolicyTests(unittest.TestCase):
         state = auto_merge(github, self.protection(), self.config(), self.merged_pr(), BASE, 4)
         self.assertIn("trusted apply-bot commit", state)
         self.assertFalse(github.writes)
+
+
+class ApproveActionRequiredTests(unittest.TestCase):
+    def test_only_action_required_pull_request_runs_are_approved(self):
+        from scheduler import approve_action_required
+        runs = [
+            {"id": 1, "event": "pull_request", "conclusion": "action_required"},
+            {"id": 2, "event": "pull_request", "conclusion": "success"},
+            {"id": 3, "event": "pull_request", "conclusion": None, "status": "in_progress"},
+        ]
+        posted = []
+
+        class Fake:
+            def pages(self, path, **query):
+                assert path == "actions/runs"
+                assert query.get("event") == "pull_request"
+                return iter(runs)
+
+            def request(self, path, body=None, **kwargs):
+                assert kwargs.get("method") == "POST"
+                posted.append(path)
+                return None
+
+        lines = []
+        approved = approve_action_required(Fake(), lines.append)
+        self.assertEqual(approved, [1])
+        self.assertEqual(posted, ["actions/runs/1/approve"])
+        self.assertEqual(lines, ["Approved workflow run 1 that was waiting at action_required."])
+
+    def test_nothing_to_approve_is_a_no_op(self):
+        from scheduler import approve_action_required
+
+        class Fake:
+            def pages(self, path, **query):
+                return iter([{"id": 9, "event": "pull_request", "conclusion": "failure"}])
+
+            def request(self, path, body=None, **kwargs):
+                raise AssertionError(path)
+
+        self.assertEqual(approve_action_required(Fake(), lambda line: None), [])
