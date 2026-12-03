@@ -17,6 +17,10 @@ inputs:
   diagnosis:
     description: Sanitized dependency incompatibility diagnosis
     required: true
+  verify:
+    description: Exact verification command(s), one per line, that the repair must pass before finishing
+    required: false
+    default: '' 
   confirmed:
     description: Maintainer confirmed a reproducible dependency incompatibility
     required: true
@@ -63,6 +67,7 @@ runs:
         REPAIRABLE_JOBS: ${{ inputs.repairable-jobs }}
         REPAIR_PATHS: ${{ inputs.paths }}
         REPAIR_DIAGNOSIS: ${{ inputs.diagnosis }}
+        REPAIR_VERIFY: ${{ inputs.verify }}
         REPAIR_PROMPT: ${{ runner.temp }}/autorepo-prompt.txt
         REPAIR_ARGS: ${{ runner.temp }}/autorepo-vibe-args
       run: |
@@ -86,10 +91,23 @@ runs:
         ARGS_FILE: ${{ steps.prepare.outputs.args-file }}
         EXPORT_DIR: ${{ runner.temp }}/autorepo-vibe-export
       run: |
+        set -o pipefail
         mkdir -p "$EXPORT_DIR"
         mapfile -t VIBE_ARGS < "$ARGS_FILE"
-        uv run --project "$GITHUB_ACTION_PATH" --no-sync vibe --trust \
-          --prompt-file "$PROMPT_FILE" --output-dir "$EXPORT_DIR" "${VIBE_ARGS[@]}"
+        for attempt in 1 2 3; do
+          echo "Vibe attempt ${attempt}/3"
+          if uv run --project "$GITHUB_ACTION_PATH" --no-sync vibe --trust \
+              --prompt-file "$PROMPT_FILE" --output-dir "$EXPORT_DIR" "${VIBE_ARGS[@]}" 2>&1 | tee "$EXPORT_DIR/vibe-run.log"; then
+            break
+          fi
+          if python3 "$GITHUB_ACTION_PATH/propose.py" --transient < "$EXPORT_DIR/vibe-run.log"; then
+            echo "Provider-transient failure (502/validation); backing off before retry." >&2
+            sleep $((attempt * 20))
+          else
+            echo "Non-transient agent failure; not retrying." >&2
+            break
+          fi
+        done
     - name: Check the repair diff and publish the artifact
       id: propose
       shell: bash

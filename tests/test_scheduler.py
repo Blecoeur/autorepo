@@ -427,6 +427,32 @@ class RepairRetryTests(unittest.TestCase):
                                       run(pr(1), conclusion="failure"), print))
         self.assertFalse(github.writes)
 
+    def test_repair_rules_accept_a_single_line_verify_command(self):
+        rule = {"job": "compatibility", "step": "dependency API regression",
+                "paths": "src/client.ts", "diagnosis": "The locked API moved.",
+                "verify": "pnpm -C packages/server test"}
+        config = {**CONFIG, "repair": {"workflow": "repair.yml", "rules": [rule]}}
+        self.assertTrue(policy(config))
+        bad = {**rule, "verify": "a\nb"}
+        with self.assertRaises(ValueError):
+            policy({**CONFIG, "repair": {"workflow": "repair.yml", "rules": [bad]}})
+        with self.assertRaises(ValueError):
+            policy({**CONFIG, "repair": {"workflow": "repair.yml",
+                                        "rules": [{**rule, "unknown": "x"}]}})
+
+    def test_repair_dispatch_carries_the_merged_verify_commands(self):
+        rule = {"job": "compatibility", "step": "dependency API regression",
+                "paths": "src/client.ts", "diagnosis": "The locked API moved.",
+                "verify": "pnpm test"}
+        github = self.github([self.repair_run()])
+        config = self.config(rules=[rule])
+        self.assertTrue(queue_repair(github, config, pr(1), BASE,
+                                     run(pr(1), conclusion="failure"), print))
+        [(path, body)] = github.writes
+        self.assertEqual(path, "actions/workflows/repair.yml/dispatches")
+        self.assertEqual(body["inputs"]["verify"], "pnpm test")
+        self.assertIn("paths", body["inputs"])
+
     def test_repair_max_attempts_is_validated(self):
         self.assertTrue(policy({**CONFIG, "repair": self.config()["repair"]}))
         config = self.config()

@@ -8,7 +8,9 @@ import re
 import subprocess
 import sys
 import tempfile
+from urllib.error import HTTPError
 from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scheduler import GitHub, SHA, eligible
@@ -22,6 +24,47 @@ SAFE_PATH = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._/-]*")
 BUDGETS = {"max_attempts": 2, "max_tokens": 1_048_576,
            "timeout_seconds": 3600, "budget_cents": 2000}
 MANIFESTS = {"package.json", "pnpm-lock.yaml", "Cargo.toml", "go.mod", "pyproject.toml"}
+
+
+TRANSIENT_MARKERS = ("Response validation failed", "raw_status_code", "502", "503", "504",
+                     "Bad Gateway", "Service Unavailable", "Gateway Timeout")
+
+
+def is_transient_failure(output):
+    """True when a Vibe run died on a provider-side error worth retrying."""
+    return any(marker in output for marker in TRANSIENT_MARKERS)
+
+
+LOG_TAIL_BYTES = 15_000
+
+
+def job_log_tail(client, job_id, limit=LOG_TAIL_BYTES):
+    """Sanitized tail of a job log; empty when unavailable (never fatal)."""
+    url = f"{client.api_url}/repos/{client.repository}/actions/jobs/{job_id}/logs"
+    request = Request(url, headers={
+        "Authorization": f"Bearer {client.token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2026-03-10",
+    })
+    try:
+        with urlopen(request, timeout=30) as response:
+            text = response.read().decode(errors="replace")
+    except HTTPError as error:
+        if error.code in {401, 403, 404}:
+            return ""
+        raise
+    return SECRETS.sub("[redacted]", text)[-limit:]
+
+
+def collect_log_excerpt(client, failed_jobs, budget=20_000):
+    """Concatenated sanitized tails of the failed repairable jobs' logs."""
+    parts = []
+    for job in failed_jobs:
+        tail = job_log_tail(client, job["id"])
+        if tail:
+            parts.append(f"### failed job: {job['name']}\n{tail}")
+    excerpt = "\n\n".join(parts)
+    return excerpt[-budget:] if len(excerpt) > budget else excerpt
 
 
 def matches(path, pattern):
@@ -96,12 +139,13 @@ def verified_job(client, env):
     if not baseline:
         raise ValueError("The selected base has no successful baseline validation")
     jobs = list(client.pages(f"actions/runs/{run_id}/jobs", key="jobs"))
-    failures = {job["name"] for job in jobs if job["conclusion"] == "failure"}
+    failed_jobs = [job for job in jobs if job["conclusion"] == "failure"]
+    failures = {job["name"] for job in failed_jobs}
     if not failures or not failures <= set(env["REPAIRABLE_JOBS"].splitlines()):
         raise ValueError("The failed validation includes a job outside the configured repair scope")
     if env.get("REPAIR_CONFIRM") != "true":
         raise ValueError("Confirm that the failure is a dependency incompatibility")
-    return branch, base, head, run_id, workflow
+    return branch, base, head, run_id, workflow, failed_jobs
 
 
 def attempt_number(client, env, branch, base, head, workflow, policy):
@@ -117,7 +161,7 @@ def attempt_number(client, env, branch, base, head, workflow, policy):
     return attempt
 
 
-def build_prompt(client, env, base, head, run_id, policy):
+def build_prompt(client, env, base, head, run_id, policy, failed_jobs=()):
     hints = list(dict.fromkeys(env.get("REPAIR_PATHS", "").split()))
     if len(hints) > 8 or not all(SAFE_PATH.fullmatch(p) and not blocked(p, policy) for p in hints):
         raise ValueError("Select up to eight non-blocked repair paths as hints")
@@ -156,9 +200,18 @@ def build_prompt(client, env, base, head, run_id, policy):
         "Do not edit, rename, create, or delete any of these blocked paths; the resulting diff is "
         "checked against this list: " + json.dumps(policy["blocked_paths"]),
         "Suggested places to look: " + (json.dumps(hints) if hints else "not provided"),
-        f"Failure location: GitHub Actions run {run_id} (do not fetch it). Maintainer diagnosis: {diagnosis}",
+        f"Failure location: GitHub Actions run {run_id}. Maintainer diagnosis: {diagnosis}",
+        "Failing CI log, sanitized tail:\n" + (collect_log_excerpt(client, failed_jobs) or "unavailable"),
         "Dependency changes:\n" + "\n".join(dependency_diff)[:60000],
     ]
+    verify = env.get("REPAIR_VERIFY", "").strip()
+    if verify:
+        if len(verify) > 1200 or any(len(line) > 300 for line in verify.splitlines()):
+            raise ValueError("Verification commands are too large")
+        prompt.append(
+            "Verification gate: run each of these exact commands from the repository root "
+            "and do NOT finish until every one of them exits 0:\n" + verify
+        )
     prompt_text = "\n\n".join(prompt)
     if len(prompt_text.encode()) > 130_000:
         raise ValueError("Repair context exceeds the configured limit")
@@ -226,17 +279,20 @@ def output_line(env, line):
 
 def main():
     mode = sys.argv[1:]
+    if mode == ["--transient"]:
+        # stdin: the Vibe run output; exit 0 when the failure is provider-transient
+        sys.exit(0 if is_transient_failure(sys.stdin.read()) else 1)
     if mode not in (["--verify"], ["--prepare"], ["--collect"]):
-        raise ValueError("Usage: propose.py --verify | --prepare | --collect")
+        raise ValueError("Usage: propose.py --verify | --prepare | --collect | --transient")
     env = os.environ
     client = GitHub(env["GITHUB_REPOSITORY"], env["GH_TOKEN"])
-    branch, base, head, run_id, workflow = verified_job(client, env)
+    branch, base, head, run_id, workflow, failed_jobs = verified_job(client, env)
     policy = read_policy(client, base)
     if mode == ["--verify"]:
         output_line(env, f"head={head}")
     elif mode == ["--prepare"]:
         attempt = attempt_number(client, env, branch, base, head, workflow, policy)
-        prompt = build_prompt(client, env, base, head, run_id, policy)
+        prompt = build_prompt(client, env, base, head, run_id, policy, failed_jobs)
         write_request(env, prompt, policy)
         output_line(env, f"attempt={attempt}")
         output_line(env, f"prompt-file={env['REPAIR_PROMPT']}")
@@ -244,6 +300,8 @@ def main():
     else:
         attempt = attempt_number(client, env, branch, base, head, workflow, policy)
         key = env.get("MISTRAL_API_KEY")
+        if not (Path(env.get("REPAIR_EXPORT", "")) / "export.json").exists():
+            raise ValueError("transient provider failure: the model produced no export")
         patch = collect_patch(env["REPAIR_CHECKOUT"], head, policy)
         if (key and key in patch) or SECRETS.search(patch):
             raise ValueError("Potential credential in generated patch")

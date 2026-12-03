@@ -5,8 +5,10 @@ import subprocess
 import tempfile
 import unittest
 
-from repair.propose import (attempt_number, blocked, build_prompt, collect_patch,
-                            matches, read_policy, write_request, vibe_usage)
+from unittest.mock import patch
+from repair.propose import (attempt_number, blocked, build_prompt, collect_log_excerpt,
+                            collect_patch, is_transient_failure, job_log_tail, matches,
+                            read_policy, write_request, vibe_usage)
 
 
 class FakeGitHub:
@@ -236,3 +238,105 @@ class CollectPatchTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TransientFailureTests(unittest.TestCase):
+    def test_provider_502_and_validation_errors_are_transient(self):
+        self.assertTrue(is_transient_failure("Error: Response validation failed: body.data.id Field required ... raw_status_code': 502"))
+        self.assertTrue(is_transient_failure("... 503 Service Unavailable ..."))
+        self.assertFalse(is_transient_failure("Error: The repair touched a blocked path: .github/workflows/ci.yml"))
+        self.assertFalse(is_transient_failure(""))
+
+    def test_job_log_tail_is_sanitized_and_capped(self):
+        class LogClient:
+            api_url = "https://api.github.com"
+            repository = "o/r"
+            token = "t"
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return ("line\n" * 5000 + "key ghp_abcdefghijklmnop\n").encode()
+
+        with patch("repair.propose.urlopen", return_value=FakeResponse()):
+            tail = job_log_tail(LogClient(), 123, limit=2000)
+        self.assertLessEqual(len(tail), 2000)
+        self.assertNotIn("ghp_abcdefghijklmnop", tail)
+        self.assertIn("[redacted]", tail)
+
+    def test_log_excerpt_joins_failed_jobs(self):
+        class LogClient:
+            api_url = "https://api.github.com"
+            repository = "o/r"
+            token = "t"
+
+        class FakeResponse:
+            def __init__(self, text):
+                self.text = text
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return self.text.encode()
+
+        jobs = [{"id": 1, "name": "CI"}, {"id": 2, "name": "audit"}]
+        with patch("repair.propose.urlopen", side_effect=[FakeResponse("boom-1"), FakeResponse("boom-2")]):
+            excerpt = collect_log_excerpt(LogClient(), jobs)
+        self.assertIn("### failed job: CI", excerpt)
+        self.assertIn("boom-1", excerpt)
+        self.assertIn("### failed job: audit", excerpt)
+
+
+class VerifyGatePromptTests(unittest.TestCase):
+    policy = {"enabled": True, "allow_bash": True, "blocked_paths": [".github/**"],
+              "max_attempts": 2, "max_tokens": 1000, "timeout_seconds": 900, "budget_cents": 300}
+
+    def client(self):
+        client = FakeGitHub(self.policy)
+        client.api_url = "https://api.github.com"
+        client.repository = "o/r"
+        client.token = "t"
+        client.request = lambda endpoint: ({"content": base64.b64encode(json.dumps(self.policy).encode()).decode()}
+                                           if endpoint.startswith("contents/.github/autorepo-repair.json")
+                                           else {"behind_by": 0, "ahead_by": 2, "files": []})
+        return client
+
+    def test_prompt_includes_the_verification_gate(self):
+        env = {"REPAIR_PATHS": "", "REPAIR_DIAGNOSIS": "build broke",
+               "REPAIR_VERIFY": "pnpm -C packages/components build\npnpm -C packages/components test"}
+        prompt = build_prompt(self.client(), env, "base", "head", 7, self.policy)
+        self.assertIn("Verification gate", prompt)
+        self.assertIn("pnpm -C packages/components test", prompt)
+        self.assertIn("do NOT finish until every one of them exits 0", prompt)
+
+    def test_prompt_includes_the_failing_log_excerpt(self):
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b"error TS2345: Argument of type 'Buffer' is not assignable"
+
+        env = {"REPAIR_PATHS": "", "REPAIR_DIAGNOSIS": "build broke"}
+        jobs = [{"id": 9, "name": "CI"}]
+        with patch("repair.propose.urlopen", return_value=FakeResponse()):
+            prompt = build_prompt(self.client(), env, "base", "head", 7, self.policy, failed_jobs=jobs)
+        self.assertIn("Failing CI log, sanitized tail", prompt)
+        self.assertIn("TS2345", prompt)
+
+    def test_oversized_verify_commands_are_rejected(self):
+        env = {"REPAIR_PATHS": "", "REPAIR_DIAGNOSIS": "x", "REPAIR_VERIFY": "c" * 1300}
+        with self.assertRaises(ValueError):
+            build_prompt(self.client(), env, "base", "head", 7, self.policy)
