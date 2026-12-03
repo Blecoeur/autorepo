@@ -410,7 +410,7 @@ def auto_merge(client, protection_client, config, pr, base, rank):
     return "merged" if result["merged"] else "automatic merge was declined by GitHub"
 
 
-def queue_repair(client, config, pr, base, validation, report):
+def queue_repair(client, config, pr, base, validation, report, targets=()):
     """Only a configured compatibility diagnostic can start a repair."""
     repair = config.get("repair")
     if not repair or validation["conclusion"] != "failure":
@@ -435,6 +435,9 @@ def queue_repair(client, config, pr, base, validation, report):
     if not baseline:
         return False
     head = pr["head"]["sha"]
+    advisories = ",".join(sorted(set(targets)))
+    if advisories and not re.fullmatch(r"GHSA(?:-[a-z0-9]{4}){3}(?:,GHSA(?:-[a-z0-9]{4}){3})*", advisories):
+        raise ValueError("Invalid advisory IDs")
     prefix = f"Autorepo repair #{pr['number']} {head} {base}"
     path = f"actions/workflows/{repair['workflow']}"
     prior = [run for run in client.pages(
@@ -455,6 +458,7 @@ def queue_repair(client, config, pr, base, validation, report):
         client.request(f"{path}/dispatches", {"ref": config["branch"], "inputs": {
             "pr": str(pr["number"]), "head": head, "validation_run": str(validation["id"]),
             "paths": paths, "diagnosis": diagnosis, "verify": verify, "confirmed": "true",
+            "advisories": advisories,
         }})
     except HTTPError as error:
         if error.code not in (403, 404, 422):
@@ -552,7 +556,7 @@ def _reconcile(client, config, alerts, report, protection_client=None):
             latest = max(history, key=lambda run: run["created_at"])
             charged = sum(max(1, run.get("run_attempt", 1)) for run in history)
             if latest["conclusion"] not in {"cancelled", "timed_out", "startup_failure", "stale"}:
-                if queue_repair(client, config, pr, base, latest, report):
+                if queue_repair(client, config, pr, base, latest, report, targets):
                     report(f"{prefix}: dispatched an in-place repair (the patch is pushed onto the original PR branch).")
                 else:
                     report(f"{prefix}: validation {latest['conclusion']}; inspect CI for the repair scope.")

@@ -622,3 +622,84 @@ class ApproveActionRequiredTests(unittest.TestCase):
                 raise AssertionError(path)
 
         self.assertEqual(approve_action_required(Fake(), lambda line: None), [])
+
+
+class RepairAdvisoriesDispatchTests(unittest.TestCase):
+    def test_repair_dispatch_carries_sanitized_advisories(self):
+        from scheduler import queue_repair
+        config = {
+            "branch": "trunk", "validation_workflow": "checks.yml",
+            "version_groups": {"production-patch": 4}, "retry_minutes": 15,
+            "max_attempts": 2, "update_timeout_minutes": 60, "pause_for_critical": False,
+            "repair": {"workflow": "repair.yml", "max_attempts": 2, "rules": [{
+                "job": "dependency-audit", "step": "Scan locked dependencies",
+                "paths": "package.json", "diagnosis": "audit failure", "verify": "pnpm audit",
+            }]},
+        }
+        dispatches = []
+
+        class Fake:
+            repository = REPO
+
+            def pages(self, path, **query):
+                if path == "pulls":
+                    return iter([pr(1)])
+                if path == f"actions/runs/{500}/jobs":
+                    return iter([{"name": "dependency-audit", "conclusion": "failure",
+                                  "steps": [{"name": "Scan locked dependencies", "conclusion": "failure"}]}])
+                if path.endswith("/runs"):
+                    return iter([run(pr(1), conclusion="success")])
+                return iter([])
+
+            def request(self, path, body=None, **kwargs):
+                if path == "branches/trunk":
+                    return {"commit": {"sha": BASE}}
+                if path.endswith("/dispatches"):
+                    dispatches.append(body)
+                    return None
+                raise AssertionError(path)
+
+        candidate = pr(1)
+        candidate["head"]["sha"] = "c" * 40
+        validation = run(candidate, conclusion="failure")
+        validation["id"] = 500
+        targets = ["GHSA-bbbb-cccc-dddd", "GHSA-aaaa-bbbb-cccc"]
+        self.assertTrue(queue_repair(Fake(), config, candidate, BASE, validation, print, targets))
+        self.assertEqual(dispatches[0]["inputs"]["advisories"], "GHSA-aaaa-bbbb-cccc,GHSA-bbbb-cccc-dddd")
+
+    def test_repair_dispatch_rejects_malformed_advisories(self):
+        from scheduler import queue_repair
+        config = {
+            "branch": "trunk", "validation_workflow": "checks.yml",
+            "version_groups": {"production-patch": 4}, "retry_minutes": 15,
+            "max_attempts": 2, "update_timeout_minutes": 60, "pause_for_critical": False,
+            "repair": {"workflow": "repair.yml", "max_attempts": 2, "rules": [{
+                "job": "dependency-audit", "step": "Scan locked dependencies",
+                "paths": "package.json", "diagnosis": "audit failure",
+            }]},
+        }
+
+        class Fake:
+            repository = REPO
+
+            def pages(self, path, **query):
+                if path == "pulls":
+                    return iter([pr(1)])
+                if path == "actions/runs/500/jobs":
+                    return iter([{"name": "dependency-audit", "conclusion": "failure",
+                                  "steps": [{"name": "Scan locked dependencies", "conclusion": "failure"}]}])
+                if path.endswith("/runs"):
+                    return iter([run(pr(1), conclusion="success")])
+                return iter([])
+
+            def request(self, path, body=None, **kwargs):
+                if path == "branches/trunk":
+                    return {"commit": {"sha": BASE}}
+                raise AssertionError(path)
+
+        candidate = pr(1)
+        candidate["head"]["sha"] = "c" * 40
+        validation = run(candidate, conclusion="failure")
+        validation["id"] = 500
+        with self.assertRaisesRegex(ValueError, "advisory"):
+            queue_repair(Fake(), config, candidate, BASE, validation, print, ["GHSA-bad; rm -rf /"])
