@@ -64,7 +64,9 @@ class FakeGitHub:
             return {**next(pr for pr in self.pulls if pr["number"] == int(path.split("/")[1])),
                     "state": "open"}
         if path.startswith("compare/"):
-            return {"ahead_by": 1, "behind_by": any(f"...{n * 40}" in path for n in self.behind)}
+            behind = any(f"...{n * 40}" in path for n in self.behind)
+            status = "identical" if path == f"compare/{BASE}...{BASE}" else ("diverged" if behind else "ahead")
+            return {"ahead_by": 1, "behind_by": behind, "status": status}
         raise AssertionError(path)
 
 
@@ -258,6 +260,59 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(github.writes[0][1]["inputs"]["head"], "1" * 40)
         github = RepairGitHub([{"name": "dependency-audit", "conclusion": "failure",
                                 "steps": [{"name": "Scan locked dependencies", "conclusion": "failure"}]}])
+        self.assertFalse(queue_repair(github, config, pr(1), BASE, run(pr(1), conclusion="failure"), print))
+        self.assertFalse(github.writes)
+
+    def test_repair_dispatches_when_base_has_no_push_ci_but_is_on_the_protected_branch(self):
+        # Controller merges use GITHUB_TOKEN, which emits no push event: the base
+        # commit has no CI run, but it is reachable from the protected branch.
+        class NoPushCiGitHub(FakeGitHub):
+            def __init__(self, jobs):
+                super().__init__([])
+                self.jobs = jobs
+
+            def pages(self, path, **query):
+                if path.endswith("/jobs"):
+                    return iter(self.jobs)
+                return iter([])
+
+        config = {**CONFIG, "repair": {
+            "workflow": "repair.yml",
+            "rules": [{"job": "compatibility", "step": "dependency API regression",
+                       "paths": "src/client.ts", "diagnosis": "The locked API moved."}],
+        }}
+        jobs = [{"name": "compatibility", "conclusion": "failure", "steps": [
+            {"name": "dependency API regression", "conclusion": "failure"},
+        ]}]
+        github = NoPushCiGitHub(jobs)
+        self.assertTrue(queue_repair(github, config, pr(1), BASE, run(pr(1), conclusion="failure"), print))
+        self.assertEqual(github.writes[0][1]["inputs"]["pr"], "1")
+
+    def test_repair_blocked_when_base_is_not_reachable_from_the_protected_branch(self):
+        class DetachedBaseGitHub(FakeGitHub):
+            def __init__(self, jobs):
+                super().__init__([])
+                self.jobs = jobs
+
+            def pages(self, path, **query):
+                if path.endswith("/jobs"):
+                    return iter(self.jobs)
+                return iter([])
+
+            def request(self, path, body=None, **kwargs):
+                if path.startswith("compare/"):
+                    return {"status": "behind", "ahead_by": 0, "behind_by": 3}
+                return super().request(path, body, **kwargs)
+
+        config = {**CONFIG, "repair": {
+            "workflow": "repair.yml",
+            "rules": [{"job": "compatibility", "step": "dependency API regression",
+                       "paths": "src/client.ts", "diagnosis": "The locked API moved."}],
+        }}
+        jobs = [{"name": "compatibility", "conclusion": "failure", "steps": [
+            {"name": "dependency API regression", "conclusion": "failure"},
+        ]}]
+        github = DetachedBaseGitHub(jobs)
         self.assertFalse(queue_repair(github, config, pr(1), BASE, run(pr(1), conclusion="failure"), print))
         self.assertFalse(github.writes)
 
@@ -558,6 +613,35 @@ class AutoMergePolicyTests(unittest.TestCase):
         # e.g. a semver-major branch) still auto-merges on green CI.
         github = self.github([self.file("go.sum")], [self.commit(BOT_ID)])
         state = auto_merge(github, self.protection(), self.config(), self.merged_pr(), BASE, None)
+        self.assertEqual(state, "merged")
+
+    def test_merge_accepts_a_base_without_push_ci_when_it_is_on_the_protected_branch(self):
+        # Controller merges use GITHUB_TOKEN and emit no push event, so the base
+        # commit can lack a CI run; it is still green via branch protection.
+        def file_(name):
+            return {"filename": name, "status": "modified"}
+
+        class NoPushCiGitHub(FakeGitHub):
+            def __init__(self):
+                candidate = pr(1)
+                candidate["base"]["sha"] = BASE
+                super().__init__([candidate])
+
+            def pages(self, path, **query):
+                if path == "pulls/1/files":
+                    return iter([file_("go.sum")])
+                if path == "pulls/1/commits":
+                    return iter([{"author": {"id": BOT_ID}, "commit": {"verification": {"verified": True}}}])
+                return iter([])
+
+            def request(self, path, body=None, **kwargs):
+                if path == "pulls/1/merge":
+                    self.writes.append((path, body))
+                    return {"merged": True}
+                return super().request(path, body, **kwargs)
+
+        github = NoPushCiGitHub()
+        state = auto_merge(github, self.protection(), self.config(), self.merged_pr(), BASE, 4)
         self.assertEqual(state, "merged")
 
     def test_in_place_repair_merges_when_green_and_paths_are_allowed(self):
