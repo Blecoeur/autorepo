@@ -341,6 +341,19 @@ def repair_policy(client, base):
     return json.loads(base64.b64decode(data["content"]))
 
 
+def trusted_commit(commit):
+    """Dependabot commits must be GitHub-signed; apply-bot commits are pushed with
+    the repository GITHUB_TOKEN and carry their provenance in the apply step
+    (verified PR/head/validation run plus the blocked-path re-check), so the
+    git-push signature is not required for them."""
+    author = (commit.get("author") or {}).get("id")
+    if author == ACTIONS_BOT_ID:
+        return True
+    if author == BOT_ID:
+        return bool((commit.get("commit") or {}).get("verification", {}).get("verified"))
+    return False
+
+
 def required_checks_green(client, head, required):
     """True when every required check context is green on the head (latest attempt)."""
     green = {check["name"] for check in client.pages(f"commits/{head}/check-runs", key="check_runs")
@@ -393,9 +406,7 @@ def auto_merge(client, protection_client, config, pr, base, rank):
     extra = [f["filename"] for f in files if f["filename"] not in merge["lockfiles"]]
     commits = list(client.pages(f"pulls/{number}/commits"))
     if (not commits or len(commits) >= 250 or any(
-        (c.get("author") or {}).get("id") not in (BOT_ID, ACTIONS_BOT_ID)
-        or not c["commit"]["verification"]["verified"]
-        for c in commits
+        not trusted_commit(c) for c in commits
     )):
         return "automatic merge blocked: changes lack verified commit provenance"
     if extra:

@@ -763,3 +763,23 @@ class AutoMergeProtectionFallbackTests(unittest.TestCase):
         state = auto_merge(github, self.no_protection(), self.config(), self.merged_pr(), BASE, 4)
         self.assertIn("required checks are not green", state)
         self.assertFalse(github.writes)
+
+
+class TrustedCommitTests(unittest.TestCase):
+    def test_apply_bot_commit_needs_no_signature(self):
+        from scheduler import trusted_commit
+        commit = {"author": {"id": ACTIONS_BOT_ID},
+                  "commit": {"verification": {"verified": False}}}
+        self.assertTrue(trusted_commit(commit))
+
+    def test_dependabot_commit_must_be_verified(self):
+        from scheduler import trusted_commit
+        self.assertTrue(trusted_commit({"author": {"id": BOT_ID},
+                                        "commit": {"verification": {"verified": True}}}))
+        self.assertFalse(trusted_commit({"author": {"id": BOT_ID},
+                                         "commit": {"verification": {"verified": False}}}))
+
+    def test_unknown_author_is_rejected(self):
+        from scheduler import trusted_commit
+        self.assertFalse(trusted_commit({"author": {"id": 1},
+                                         "commit": {"verification": {"verified": True}}}))
