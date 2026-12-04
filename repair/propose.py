@@ -13,7 +13,7 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from scheduler import GitHub, SHA, eligible
+from scheduler import GitHub, SHA, base_green, eligible
 
 SECRETS = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:gh[pousr]_|github_pat_|sk-[a-z0-9-]+)[A-Za-z0-9_]{12,}"
@@ -133,10 +133,7 @@ def verified_job(client, env):
         or not re.fullmatch(rf"Autorepo #{number} {head} {base} [0-9a-f]{{16}}", run["display_title"])
     ):
         raise ValueError("The failure must be from Autorepo CI on the current PR head and base")
-    baseline = next((candidate for candidate in client.pages(
-        f"actions/workflows/{validation}/runs", key="workflow_runs", branch=branch, event="push",
-        head_sha=base) if candidate["head_sha"] == base and candidate["conclusion"] == "success"), None)
-    if not baseline:
+    if not base_green(client, branch, validation, base):
         raise ValueError("The selected base has no successful baseline validation")
     jobs = list(client.pages(f"actions/runs/{run_id}/jobs", key="jobs"))
     failed_jobs = [job for job in jobs if job["conclusion"] == "failure"]
