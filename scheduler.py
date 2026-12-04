@@ -361,7 +361,7 @@ def required_checks_green(client, head, required):
     return set(required) <= green
 
 
-def base_green(client, config, base):
+def base_green(client, branch, validation, base):
     """True when the base commit is known green.
 
     A successful push CI run on the base is the direct evidence. Merges made
@@ -371,14 +371,12 @@ def base_green(client, config, base):
     from the protected branch, where strict required checks were enforced at
     merge time.
     """
-    workflow = config["validation_workflow"]
-    baseline = next((r for r in client.pages(f"actions/workflows/{workflow}/runs", key="workflow_runs",
-                                             branch=config["branch"], event="push", head_sha=base)
+    baseline = next((r for r in client.pages(f"actions/workflows/{validation}/runs", key="workflow_runs",
+                                             branch=branch, event="push", head_sha=base)
                      if r["head_sha"] == base and r["conclusion"] == "success"), None)
     if baseline:
         return True
-    branch = quote(config["branch"], safe="")
-    head = client.request(f"branches/{branch}")["commit"]["sha"]
+    head = client.request(f"branches/{quote(branch, safe='')}")["commit"]["sha"]
     return client.request(f"compare/{base}...{head}").get("status") in ("ahead", "identical")
 
 
@@ -415,7 +413,7 @@ def auto_merge(client, protection_client, config, pr, base, rank):
             return "automatic merge blocked: strict GitHub Actions checks and protection for all actors are required"
     elif not required_checks_green(client, head, merge["required_checks"]):
         return "automatic merge blocked: required checks are not green on the validated head"
-    if not base_green(client, config, base):
+    if not base_green(client, config["branch"], config["validation_workflow"], base):
         return "automatic merge blocked: the current base has no successful CI baseline"
     files = list(client.pages(f"pulls/{number}/files"))
     if not files or len(files) >= 3000 or any(f["status"] != "modified" for f in files):
@@ -469,7 +467,7 @@ def queue_repair(client, config, pr, base, validation, report, targets=()):
                           for index, (_, rule) in enumerate(matches, start=1))
     verify = "\n".join(dict.fromkeys(
         rule["verify"] for _, rule in matches if rule.get("verify")))
-    if not base_green(client, config, base):
+    if not base_green(client, config["branch"], config["validation_workflow"], base):
         return False
     head = pr["head"]["sha"]
     advisories = ",".join(sorted(set(targets)))
