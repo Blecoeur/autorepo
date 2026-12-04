@@ -703,3 +703,63 @@ class RepairAdvisoriesDispatchTests(unittest.TestCase):
         validation["id"] = 500
         with self.assertRaisesRegex(ValueError, "advisory"):
             queue_repair(Fake(), config, candidate, BASE, validation, print, ["GHSA-bad; rm -rf /"])
+
+
+class AutoMergeProtectionFallbackTests(unittest.TestCase):
+    def config(self):
+        return {**CONFIG, "merge": {"method": "squash", "required_checks": ["CI"],
+                                    "lockfiles": ["go.sum"]}}
+
+    def github(self, check_runs):
+        class MergeGitHub(FakeGitHub):
+            def __init__(self):
+                candidate = pr(1)
+                candidate["base"]["sha"] = BASE
+                super().__init__([candidate])
+
+            def pages(self, path, **query):
+                if path == "pulls/1/files":
+                    return iter([{"filename": "go.sum", "status": "modified"}])
+                if path == "pulls/1/commits":
+                    return iter([{"author": {"id": BOT_ID},
+                                  "commit": {"verification": {"verified": True}}}])
+                if path == "actions/workflows/checks.yml/runs" and query.get("event") == "push":
+                    return iter([{"head_sha": BASE, "conclusion": "success"}])
+                if path.startswith("commits/") and path.endswith("/check-runs"):
+                    return iter(check_runs)
+                return iter([])
+
+            def request(self, path, body=None, **kwargs):
+                if path == "pulls/1/merge":
+                    self.writes.append((path, body))
+                    return {"merged": True}
+                return super().request(path, body, **kwargs)
+
+        return MergeGitHub()
+
+    class no_protection:
+        def request(self, path):
+            raise HTTPError("404", 404, "Not Found", None, None)
+
+    def merged_pr(self):
+        candidate = pr(1)
+        candidate["base"]["sha"] = BASE
+        return candidate
+
+    def test_fallback_merges_when_required_checks_are_green(self):
+        github = self.github([{"name": "CI", "status": "completed", "conclusion": "success"}])
+        state = auto_merge(github, self.no_protection(), self.config(), self.merged_pr(), BASE, 4)
+        self.assertEqual(state, "merged")
+        self.assertEqual(github.writes[0][0], "pulls/1/merge")
+
+    def test_fallback_blocks_when_a_required_check_is_not_green(self):
+        github = self.github([{"name": "CI", "status": "completed", "conclusion": "failure"}])
+        state = auto_merge(github, self.no_protection(), self.config(), self.merged_pr(), BASE, 4)
+        self.assertIn("required checks are not green", state)
+        self.assertFalse(github.writes)
+
+    def test_fallback_blocks_when_a_required_check_is_missing(self):
+        github = self.github([{"name": "Other", "status": "completed", "conclusion": "success"}])
+        state = auto_merge(github, self.no_protection(), self.config(), self.merged_pr(), BASE, 4)
+        self.assertIn("required checks are not green", state)
+        self.assertFalse(github.writes)

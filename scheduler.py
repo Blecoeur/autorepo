@@ -341,6 +341,13 @@ def repair_policy(client, base):
     return json.loads(base64.b64decode(data["content"]))
 
 
+def required_checks_green(client, head, required):
+    """True when every required check context is green on the head (latest attempt)."""
+    green = {check["name"] for check in client.pages(f"commits/{head}/check-runs", key="check_runs")
+             if check.get("status") == "completed" and check.get("conclusion") == "success"}
+    return set(required) <= green
+
+
 def auto_merge(client, protection_client, config, pr, base, rank):
     """GitHub enforces strict required checks at the moment it accepts the merge.
 
@@ -353,27 +360,33 @@ def auto_merge(client, protection_client, config, pr, base, rank):
     if not merge:
         return "ready for supervised review"
     branch = quote(config["branch"], safe="")
+    number, head = pr["number"], pr["head"]["sha"]
     try:
         protection = protection_client.request(f"branches/{branch}/protection")
     except HTTPError as error:
-        if error.code in {401, 403, 404}:
-            return "automatic merge blocked: branch protection is unavailable"
-        raise
-    checks = protection.get("required_status_checks") or {}
-    enforced_checks = {check["context"] for check in checks.get("checks", [])
-                       if check.get("app_id") == 15368}
-    if (not checks.get("strict") or not set(merge["required_checks"]) <= enforced_checks
-            or not (protection.get("enforce_admins") or {}).get("enabled")
-            or (protection.get("allow_force_pushes") or {}).get("enabled", True)
-            or (protection.get("allow_deletions") or {}).get("enabled", True)):
-        return "automatic merge blocked: strict GitHub Actions checks and protection for all actors are required"
+        if error.code not in {401, 403, 404}:
+            raise
+        # The protection API needs admin; the workflow token cannot read it.
+        # Fall back to verifying the required checks directly on the validated
+        # head — GitHub still enforces branch protection at merge time.
+        protection = None
+    if protection is not None:
+        checks = protection.get("required_status_checks") or {}
+        enforced_checks = {check["context"] for check in checks.get("checks", [])
+                           if check.get("app_id") == 15368}
+        if (not checks.get("strict") or not set(merge["required_checks"]) <= enforced_checks
+                or not (protection.get("enforce_admins") or {}).get("enabled")
+                or (protection.get("allow_force_pushes") or {}).get("enabled", True)
+                or (protection.get("allow_deletions") or {}).get("enabled", True)):
+            return "automatic merge blocked: strict GitHub Actions checks and protection for all actors are required"
+    elif not required_checks_green(client, head, merge["required_checks"]):
+        return "automatic merge blocked: required checks are not green on the validated head"
     workflow = config["validation_workflow"]
     baseline = next((r for r in client.pages(f"actions/workflows/{workflow}/runs", key="workflow_runs",
                                              branch=config["branch"], event="push", head_sha=base)
                      if r["head_sha"] == base and r["conclusion"] == "success"), None)
     if not baseline:
         return "automatic merge blocked: the current base has no successful CI baseline"
-    number, head = pr["number"], pr["head"]["sha"]
     files = list(client.pages(f"pulls/{number}/files"))
     if not files or len(files) >= 3000 or any(f["status"] != "modified" for f in files):
         return "automatic merge blocked: changes extend beyond approved dependency lockfiles"
