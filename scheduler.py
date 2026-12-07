@@ -570,6 +570,9 @@ def _reconcile(client, config, alerts, report, protection_client=None):
         if config.get("publish_status"):
             publish_status(client, pr, base, targets, history)
         if not needs_validation:
+            comparison = client.request(f"compare/{base}...{pr['head']['sha']}?per_page=1")
+            if close_empty_pr(client, pr, branch, base, comparison, report):
+                continue
             state = (auto_merge(client, protection_client or client, config, pr, base, rank)
                      if not active and not (critical and config["pause_for_critical"])
                      else "ready for supervised review")

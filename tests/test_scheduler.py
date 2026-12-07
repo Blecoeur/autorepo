@@ -162,6 +162,31 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(closure, ("pulls/1", {"state": "closed"}))
         self.assertEqual(validation[1]["inputs"]["pr"], "2")
 
+    def test_closes_empty_pr_on_the_validated_path_before_merge(self):
+        candidate = pr(1)
+        refreshed = {**candidate, "state": "open", "changed_files": 0,
+                     "base": {**candidate["base"], "sha": BASE}}
+
+        class EmptyValidatedGitHub(FakeGitHub):
+            def pages(self, path, **query):
+                if path == "issues/1/comments":
+                    return iter([])
+                return super().pages(path, **query)
+
+            def request(self, path, body=None, **kwargs):
+                if path == "pulls/1" and body is None:
+                    return refreshed
+                if path == f"compare/{BASE}...{'1' * 40}?per_page=1":
+                    return {"ahead_by": 1, "behind_by": 0, "files": []}
+                return super().request(path, body, **kwargs)
+
+        github = EmptyValidatedGitHub([candidate], [run(candidate)])
+        report = self.reconcile(github)
+        self.assertIn("PR #1: closed with a comment", report)
+        self.assertEqual([path for path, _ in github.writes],
+                         ["issues/1/comments", "pulls/1"])
+        self.assertEqual(github.writes[-1], ("pulls/1", {"state": "closed"}))
+
     def test_failed_validation_does_not_block_backlog(self):
         github = FakeGitHub([pr(1), pr(2)], [run(pr(1), conclusion="failure")])
         report = self.reconcile(github)
