@@ -108,11 +108,18 @@ def read_policy(client, base):
     return policy
 
 
-def verified_job(client, env):
+def verified_job(client, env, allow_base_move=False):
+    """Verify the repair request against live GitHub state.
+
+    allow_base_move (collect time only): tolerate the default branch moving while
+    the PR head stayed unchanged. The patch is head-relative, so it is still valid;
+    the controller revalidates the repaired head against the new base.
+    """
     branch = client.request("")["default_branch"]
     if env["GITHUB_EVENT_NAME"] != "workflow_dispatch" or env["GITHUB_REF"] != f"refs/heads/{branch}":
         raise ValueError("Repair must run on the default branch")
-    base = client.request(f"branches/{quote(branch, safe='')}")["commit"]["sha"]
+    base_now = client.request(f"branches/{quote(branch, safe='')}")["commit"]["sha"]
+    base = env["GITHUB_SHA"] if allow_base_move else base_now
     number, run_id = env["REPAIR_PR"], env["VALIDATION_RUN"]
     if not all(re.fullmatch(r"[1-9][0-9]*", value) for value in (number, run_id)):
         raise ValueError("Enter valid PR and validation run IDs")
@@ -120,9 +127,11 @@ def verified_job(client, env):
     if pr["state"] != "open" or not eligible(pr, client.repository, branch):
         raise ValueError("Repair requires an open, same-repository Dependabot pull request")
     head = pr["head"]["sha"]
-    if (not SHA.fullmatch(head) or not SHA.fullmatch(base)
-            or env["GITHUB_SHA"] != base or env["REPAIR_HEAD"] != head):
-        raise ValueError("Repair context changed")
+    if not SHA.fullmatch(head) or not SHA.fullmatch(base_now) or env["REPAIR_HEAD"] != head:
+        raise ValueError("Repair context changed: the PR head moved")
+    base_moved = env["GITHUB_SHA"] != base_now
+    if base_moved and not allow_base_move:
+        raise ValueError("Repair context changed: the base moved")
     run = client.request(f"actions/runs/{run_id}")
     workflow, _ = env["GITHUB_WORKFLOW_REF"].split("@", 1)
     configuration = client.request(f"contents/.github/autorepo.json?ref={base}")
@@ -142,7 +151,7 @@ def verified_job(client, env):
         raise ValueError("The failed validation includes a job outside the configured repair scope")
     if env.get("REPAIR_CONFIRM") != "true":
         raise ValueError("Confirm that the failure is a dependency incompatibility")
-    return branch, base, head, run_id, workflow, failed_jobs
+    return branch, base, head, run_id, workflow, failed_jobs, base_moved
 
 
 def attempt_number(client, env, branch, base, head, workflow, policy):
@@ -209,6 +218,20 @@ def build_prompt(client, env, base, head, run_id, policy, failed_jobs=()):
             "Verification gate: run each of these exact commands from the repository root "
             "and do NOT finish until every one of them exits 0:\n" + verify
         )
+    prompt += [
+        "Verification honesty: when you finish, list each verification command with its exit "
+        "code. Never claim the gates pass while any of them fails. If a failure also "
+        "reproduces on the base checkout (../autorepo-base), report it explicitly as "
+        "'pre-existing on base' — that is a valid outcome to report, not something to hide.",
+        "Blocked paths are absolute: if the only possible fix requires creating, editing, or "
+        "deleting one of them, do not touch it and do not work around it — stop and report "
+        "'blocked: <path>' with your diagnosis. A stopped run with a clear report beats a "
+        "patch that will be rejected.",
+        "Final summary: end every run — including one stopped by the budget — with a short "
+        "structured summary: changed paths, each verification command and its exit code, and "
+        "what remains unverified. The diff is collected whatever happens; this summary is "
+        "what tells reviewers whether the patch is complete, partial, or exploratory.",
+    ]
     prompt_text = "\n\n".join(prompt)
     if len(prompt_text.encode()) > 130_000:
         raise ValueError("Repair context exceeds the configured limit")
@@ -283,7 +306,9 @@ def main():
         raise ValueError("Usage: propose.py --verify | --prepare | --collect | --transient")
     env = os.environ
     client = GitHub(env["GITHUB_REPOSITORY"], env["GH_TOKEN"])
-    branch, base, head, run_id, workflow, failed_jobs = verified_job(client, env)
+    allow_base_move = mode == ["--collect"]
+    branch, base, head, run_id, workflow, failed_jobs, base_moved = verified_job(
+        client, env, allow_base_move=allow_base_move)
     policy = read_policy(client, base)
     if mode == ["--verify"]:
         output_line(env, f"head={head}")
@@ -304,10 +329,14 @@ def main():
             raise ValueError("Potential credential in generated patch")
         output = Path(env["REPAIR_OUTPUT"])
         output.mkdir(exist_ok=False)
+        if base_moved:
+            print("Base moved during the repair run; salvaging the patch — the controller "
+                  "revalidates the repaired head against the new base.", file=sys.stderr)
         (output / "repair.patch").write_text(patch)
         (output / "provenance.json").write_text(json.dumps(
             {"pr": int(env["REPAIR_PR"]), "validation_run": int(run_id), "base": base,
-             "head": head, "attempt": attempt, "vibe": vibe_usage(env.get("REPAIR_EXPORT", ""))},
+             "head": head, "attempt": attempt, "base_moved": base_moved,
+             "vibe": vibe_usage(env.get("REPAIR_EXPORT", ""))},
             indent=2) + "\n")
 
 

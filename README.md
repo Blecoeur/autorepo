@@ -68,6 +68,14 @@ and ordinary runner network access: the prompt blocklist is guidance, not
 isolation, so treat the patch as untrusted and keep the propose job
 unprivileged. The CLI cost setting is indicative.
 
+If the default branch moves while a repair run is in progress, the proposal is
+not discarded as long as the PR head is unchanged: the patch is head-relative,
+so it is still published and applied in place, and CI plus the controller's
+next validation run judge it against the new base (the provenance records
+`base_moved: true`). Only a moved PR head (Dependabot recreating the PR)
+invalidates the run — that case still reports "Repair context changed", and
+the fresh head re-enters the ordinary validate → repair path.
+
 GitHub access inside the repair job: headless runners cannot complete the connector OAuth flow, so the action passes the job's read-only `github.token` to Vibe as `GH_TOKEN`/`GITHUB_TOKEN` for authenticated `gh`/API fallback. To make the Mistral `github` connector itself functional, install the Mistral GitHub App (`https://github.com/apps/mistralai/installations/new`) on the target repositories, connect GitHub in the Mistral console, and use a `MISTRAL_API_KEY` with personal (not shared-only) connector access.
 
 ## Maintenance release drafts
