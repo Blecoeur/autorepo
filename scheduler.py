@@ -227,6 +227,10 @@ def update(client, config, pr, base):
         if error.code == 422:
             mark("failure")
             return "branch update rejected; inspect conflict and request Dependabot recreation", False
+        if error.code in (403, 409):
+            # A concurrent reconcile run (push and workflow_run triggers overlap) is
+            # updating this branch right now; leave the marker pending, retry next cycle.
+            return "branch update already in progress; retry next reconcile", True
         raise
     return "branch update requested", True
 
