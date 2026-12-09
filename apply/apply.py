@@ -49,12 +49,16 @@ def verified_context(client, env):
     if pr["state"] != "open" or not eligible(pr, client.repository, branch):
         raise ValueError("Apply requires an open, same-repository Dependabot pull request")
     head = pr["head"]["sha"]
-    if (not SHA.fullmatch(head) or not SHA.fullmatch(base)
-            or env["GITHUB_SHA"] != base or env["REPAIR_HEAD"] != head):
-        raise ValueError("Apply context changed: the PR head or base moved")
+    if not SHA.fullmatch(head) or not SHA.fullmatch(base) or env["REPAIR_HEAD"] != head:
+        raise ValueError("Apply context changed: the PR head moved")
+    if env["GITHUB_SHA"] != base:
+        # The patch is head-relative: push it onto the unchanged PR branch and let
+        # CI plus the controller's validation judge it against the new base.
+        print("Base moved during the repair; applying to the unchanged PR head anyway.",
+              file=sys.stderr)
     run = client.request(f"actions/runs/{run_id}")
-    if run["conclusion"] != "failure" or run["head_sha"] != base:
-        raise ValueError("The validation run must be a failure on the current base")
+    if run["conclusion"] != "failure" or run["head_sha"] != env["GITHUB_SHA"]:
+        raise ValueError("The validation run must be a failure on the dispatch base")
     return branch, base, head, int(number), run_id, pr["head"]["ref"]
 
 

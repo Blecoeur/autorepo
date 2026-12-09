@@ -1,9 +1,10 @@
 import json
 from pathlib import Path
+import re
 import tempfile
 import unittest
 
-from apply.apply import check_patch_paths, verify_artifact
+from apply.apply import check_patch_paths, verified_context, verify_artifact
 
 POLICY = {"enabled": True, "allow_bash": True, "blocked_paths": [".github/**", "**/*.test.*"],
           "max_attempts": 2, "max_tokens": 1000, "timeout_seconds": 900, "budget_cents": 300}
@@ -116,3 +117,46 @@ class ApproveNewRunsTests(unittest.TestCase):
                 raise AssertionError(path)
 
         self.assertEqual(approve_new_runs(Fake(), "dependabot/npm/x", "c" * 40, attempts=2, delay=0), [])
+
+
+class ApplyContextClient:
+    """Fake GitHub API for verified_context: repo, branch, PR, validation run."""
+
+    def __init__(self, base_now, pr_head, dispatch_base):
+        self.repository = "o/r"
+        self.base_now = base_now
+        self.pr_head = pr_head
+        self.dispatch_base = dispatch_base
+
+    def request(self, endpoint):
+        if endpoint == "":
+            return {"default_branch": "main"}
+        if endpoint.startswith("branches/"):
+            return {"commit": {"sha": self.base_now}}
+        if endpoint.startswith("pulls/"):
+            return {"state": "open", "draft": False, "base": {"ref": "main"},
+                    "user": {"id": 49699333, "login": "dependabot[bot]"},
+                    "head": {"sha": self.pr_head, "ref": "dependabot/npm_and_yarn/x-1.0.0",
+                             "repo": {"full_name": "o/r"}}}
+        if re.fullmatch(r"actions/runs/\d+", endpoint):
+            return {"head_sha": self.dispatch_base, "conclusion": "failure"}
+        raise AssertionError(f"Unexpected endpoint: {endpoint}")
+
+
+class ApplyContextTests(unittest.TestCase):
+    def env(self, dispatch_base, head):
+        return {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main",
+                "GITHUB_SHA": dispatch_base, "REPAIR_PR": "7", "VALIDATION_RUN": "99",
+                "REPAIR_HEAD": head}
+
+    def test_apply_tolerates_a_moved_base_when_the_head_is_stable(self):
+        client = ApplyContextClient(base_now="c" * 40, pr_head="a" * 40, dispatch_base="b" * 40)
+        branch, base, head, number, run_id, head_ref = verified_context(
+            client, self.env("b" * 40, "a" * 40))
+        self.assertEqual((branch, base, head), ("main", "c" * 40, "a" * 40))
+        self.assertEqual(head_ref, "dependabot/npm_and_yarn/x-1.0.0")
+
+    def test_apply_rejects_a_moved_head(self):
+        client = ApplyContextClient(base_now="c" * 40, pr_head="d" * 40, dispatch_base="b" * 40)
+        with self.assertRaisesRegex(ValueError, "PR head moved"):
+            verified_context(client, self.env("b" * 40, "a" * 40))

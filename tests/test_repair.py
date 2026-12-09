@@ -1,6 +1,7 @@
 import base64
 import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -8,7 +9,7 @@ import unittest
 from unittest.mock import patch
 from repair.propose import (attempt_number, blocked, build_prompt, collect_log_excerpt,
                             collect_patch, is_transient_failure, job_log_tail, matches,
-                            read_policy, write_request, vibe_usage)
+                            read_policy, verified_job, write_request, vibe_usage)
 
 
 class FakeGitHub:
@@ -340,3 +341,107 @@ class VerifyGatePromptTests(unittest.TestCase):
         env = {"REPAIR_PATHS": "", "REPAIR_DIAGNOSIS": "x", "REPAIR_VERIFY": "c" * 1300}
         with self.assertRaises(ValueError):
             build_prompt(self.client(), env, "base", "head", 7, self.policy)
+
+
+class RepairInstructionTests(unittest.TestCase):
+    policy = {"enabled": True, "allow_bash": True, "blocked_paths": [".github/**"],
+              "max_attempts": 2, "max_tokens": 1000, "timeout_seconds": 900, "budget_cents": 300}
+
+    def client(self):
+        client = FakeGitHub(self.policy)
+        client.request = lambda endpoint: ({"content": base64.b64encode(json.dumps(self.policy).encode()).decode()}
+                                           if endpoint.startswith("contents/.github/autorepo-repair.json")
+                                           else {"behind_by": 0, "ahead_by": 2, "files": []})
+        return client
+
+    def prompt(self):
+        env = {"REPAIR_PATHS": "", "REPAIR_DIAGNOSIS": "build broke"}
+        return build_prompt(self.client(), env, "base", "head", 7, self.policy)
+
+    def test_prompt_demands_honest_gate_reporting(self):
+        prompt = self.prompt()
+        self.assertIn("Verification honesty", prompt)
+        self.assertIn("Never claim the gates pass while any of them fails", prompt)
+        self.assertIn("pre-existing on base", prompt)
+
+    def test_prompt_makes_blocked_paths_absolute(self):
+        prompt = self.prompt()
+        self.assertIn("Blocked paths are absolute", prompt)
+        self.assertIn("blocked: <path>", prompt)
+
+    def test_prompt_requires_a_structured_final_summary(self):
+        prompt = self.prompt()
+        self.assertIn("Final summary", prompt)
+        self.assertIn("what remains unverified", prompt)
+
+
+class RepairContextClient:
+    """Fake GitHub API for verified_job: repo, branch, PR, validation run, jobs."""
+
+    def __init__(self, base_now, pr_head, dispatch_base):
+        self.repository = "o/r"
+        self.base_now = base_now
+        self.pr_head = pr_head
+        self.dispatch_base = dispatch_base
+
+    def request(self, endpoint):
+        if endpoint == "":
+            return {"default_branch": "main"}
+        if endpoint.startswith("branches/"):
+            return {"commit": {"sha": self.base_now}}
+        if endpoint.startswith("pulls/"):
+            return {"state": "open", "draft": False, "base": {"ref": "main"},
+                    "user": {"id": 49699333, "login": "dependabot[bot]"},
+                    "head": {"sha": self.pr_head, "repo": {"full_name": "o/r"}}}
+        if re.fullmatch(r"actions/runs/\d+", endpoint):
+            return {"head_sha": self.dispatch_base, "head_branch": "main",
+                    "conclusion": "failure", "event": "workflow_dispatch",
+                    "path": ".github/workflows/main.yml",
+                    "display_title": f"Autorepo #7 {self.pr_head} {self.dispatch_base} {'a' * 16}"}
+        if endpoint.startswith("contents/.github/autorepo.json"):
+            return {"content": base64.b64encode(
+                json.dumps({"validation_workflow": "main.yml"}).encode()).decode()}
+        raise AssertionError(f"Unexpected endpoint: {endpoint}")
+
+    def pages(self, endpoint, key, **filters):
+        if endpoint.endswith("/jobs"):
+            return [{"name": "Lint, build and unit tests", "conclusion": "failure"}]
+        if key == "workflow_runs" and endpoint.startswith("actions/workflows/"):
+            return [{"head_sha": self.dispatch_base, "conclusion": "success"}]
+        return []
+
+
+def repair_env(dispatch_base, head):
+    return {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main",
+            "GITHUB_SHA": dispatch_base, "GITHUB_REPOSITORY": "o/r", "GH_TOKEN": "t",
+            "REPAIR_PR": "7", "VALIDATION_RUN": "99", "REPAIR_HEAD": head,
+            "REPAIRABLE_JOBS": "Lint, build and unit tests\ndependency-audit",
+            "REPAIR_CONFIRM": "true",
+            "GITHUB_WORKFLOW_REF": "o/r/.github/workflows/main.yml@abc",
+            "GITHUB_RUN_ID": "1000"}
+
+
+class VerifiedJobSalvageTests(unittest.TestCase):
+    DISPATCH = "b" * 40
+    MOVED = "c" * 40
+    HEAD = "a" * 40
+
+    def test_collect_tolerates_a_moved_base_when_the_head_is_stable(self):
+        client = RepairContextClient(base_now=self.MOVED, pr_head=self.HEAD,
+                                     dispatch_base=self.DISPATCH)
+        branch, base, head, run_id, workflow, failed, base_moved = verified_job(
+            client, repair_env(self.DISPATCH, self.HEAD), allow_base_move=True)
+        self.assertEqual((branch, base, head), ("main", self.DISPATCH, self.HEAD))
+        self.assertTrue(base_moved)
+
+    def test_verify_and_prepare_still_reject_a_moved_base(self):
+        client = RepairContextClient(base_now=self.MOVED, pr_head=self.HEAD,
+                                     dispatch_base=self.DISPATCH)
+        with self.assertRaisesRegex(ValueError, "base moved"):
+            verified_job(client, repair_env(self.DISPATCH, self.HEAD))
+
+    def test_collect_rejects_a_moved_head_even_when_base_move_is_allowed(self):
+        client = RepairContextClient(base_now=self.MOVED, pr_head="d" * 40,
+                                     dispatch_base=self.DISPATCH)
+        with self.assertRaisesRegex(ValueError, "PR head moved"):
+            verified_job(client, repair_env(self.DISPATCH, self.HEAD), allow_base_move=True)
