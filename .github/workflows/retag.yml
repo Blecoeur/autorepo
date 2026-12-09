@@ -1,0 +1,35 @@
+# Keeps the v1 tag on the latest main commit, so consumer repos can pin
+# `OWNER/autorepo@v1` and receive updates automatically. A SHA pin cannot be
+# bumped automatically from consumer repos (GitHub Apps are refused when
+# pushing .github/workflows changes there), but moving a tag here needs only
+# contents: write on this repository.
+name: Retag v1
+
+on:
+    push:
+        branches: [main]
+    workflow_dispatch:
+
+permissions:
+    contents: write
+
+concurrency:
+    group: retag-v1
+    cancel-in-progress: true
+
+jobs:
+    retag:
+        runs-on: ubuntu-latest
+        timeout-minutes: 2
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+              with:
+                  persist-credentials: true
+                  fetch-depth: 0
+            - name: Move v1 to HEAD of main
+              run: |
+                  git config user.name "github-actions[bot]"
+                  git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                  git tag -f v1 HEAD
+                  git push --force origin refs/tags/v1
+                  echo "v1 -> $(git rev-parse HEAD)"
