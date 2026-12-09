@@ -115,6 +115,19 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual([p for p, _ in github.writes], [f"statuses/{'1' * 40}", "pulls/1/update-branch"])
 
     @patch("scheduler.sleep")
+    def test_update_branch_race_is_retried_next_cycle(self, _sleep):
+        class RacingGitHub(FakeGitHub):
+            def request(self, path, body=None, **kwargs):
+                if path == "pulls/1/update-branch":
+                    raise HTTPError("403", 403, "Forbidden", None, None)
+                return super().request(path, body, **kwargs)
+
+        github = RacingGitHub([pr(1), pr(2)], behind=("1", "2"))
+        report = self.reconcile(github)
+        self.assertIn("branch update already in progress", report)
+        self.assertIn(f"statuses/{'1' * 40}", [p for p, _ in github.writes])
+
+    @patch("scheduler.sleep")
     def test_dispatches_validation_for_updated_head_in_same_run(self, _sleep):
         candidate = pr(1)
         refreshed = {**candidate, "state": "open", "head": {**candidate["head"], "sha": "a" * 40}}
