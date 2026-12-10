@@ -5,7 +5,7 @@ from urllib.error import HTTPError
 from datetime import datetime, timezone
 from unittest.mock import patch
 
-from scheduler import (ACTIONS_BOT_ID, BOT_ID, REPORT_MARKER, GitHub, auto_merge,
+from scheduler import (ACTIONS_BOT_ID, BOT_ID, MARKER, REPORT_MARKER, GitHub, auto_merge,
                        identity, policy, queue_repair, reconcile, target_key)
 from validate.verify import verify
 
@@ -39,13 +39,16 @@ def alert(number, severity="CRITICAL"):
 class FakeGitHub:
     repository = REPO
 
-    def __init__(self, pulls, runs=(), behind=()):
+    def __init__(self, pulls, runs=(), behind=(), comments=None):
         self.pulls, self.runs, self.behind = pulls, runs, behind
+        self.comments = comments or {}
         self.writes = []
 
     def pages(self, path, **query):
         if path == "pulls":
             return iter(self.pulls)
+        if path.endswith("/comments"):
+            return iter(self.comments.get(path, []))
         if path.endswith("/runs"):
             return (run for run in self.runs
                     if query.get("status", run["status"]) == run["status"]
@@ -126,6 +129,45 @@ class ReconcileTests(unittest.TestCase):
         report = self.reconcile(github)
         self.assertIn("branch update already in progress", report)
         self.assertIn(f"statuses/{'1' * 40}", [p for p, _ in github.writes])
+
+    @patch("scheduler.sleep")
+    def test_rejected_update_asks_dependabot_to_recreate(self, _sleep):
+        class ConflictingGitHub(FakeGitHub):
+            def request(self, path, body=None, **kwargs):
+                if path == "pulls/1/update-branch":
+                    raise HTTPError("422", 422, "Unprocessable Entity", None, None)
+                return super().request(path, body, **kwargs)
+
+        github = ConflictingGitHub([pr(1), pr(2)], behind=("1", "2"))
+        report = self.reconcile(github)
+        self.assertIn("asked Dependabot to recreate", report)
+        comments = [body for path, body in github.writes if path == "issues/1/comments"]
+        self.assertEqual(len(comments), 1)
+        self.assertIn("@dependabot rebase", comments[0]["body"])
+
+    @patch("scheduler.sleep")
+    def test_parked_pr_with_failure_marker_is_asked_once(self, _sleep):
+        marker = {"context": MARKER, "state": "failure", "description": BASE,
+                  "creator": {"id": ACTIONS_BOT_ID}, "updated_at": "2026-01-22T00:00:00Z"}
+
+        class ParkedGitHub(FakeGitHub):
+            def pages(self, path, **query):
+                if path.endswith("/statuses"):
+                    return iter([marker])
+                return super().pages(path, **query)
+
+        github = ParkedGitHub([pr(1), pr(2)], behind=("1", "2"))
+        report = self.reconcile(github)
+        self.assertIn("asked Dependabot to recreate", report)
+        [comment] = [body for path, body in github.writes if path == "issues/1/comments"]
+        self.assertIn("@dependabot rebase", comment["body"])
+
+        github = ParkedGitHub([pr(1), pr(2)], behind=("1", "2"), comments={
+            "issues/1/comments": [{"user": {"id": ACTIONS_BOT_ID},
+                                   "body": "autorepo: asked Dependabot to recreate this PR on the current base\n@dependabot rebase"}],
+        })
+        self.reconcile(github)
+        self.assertNotIn("issues/1/comments", [p for p, _ in github.writes])
 
     @patch("scheduler.sleep")
     def test_dispatches_validation_for_updated_head_in_same_run(self, _sleep):
