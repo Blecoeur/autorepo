@@ -18,6 +18,7 @@ SEVERITY = {"CRITICAL": 0, "HIGH": 1, "MODERATE": 2, "LOW": 3}
 MARKER = "autorepo/update"
 VALIDATION = "autorepo/validation"
 REPORT_MARKER = "<!-- autorepo-report -->"
+REBASE_REQUEST = "autorepo: asked Dependabot to recreate this PR on the current base"
 ACTIONS_BOT_ID = 41898282
 UPDATE_POLL_ATTEMPTS = 7
 UPDATE_POLL_SECONDS = 5
@@ -210,10 +211,12 @@ def update(client, config, pr, base):
                    s["description"] == base and s["creator"]["id"] == ACTIONS_BOT_ID), None)
     if marker:
         if marker["state"] == "failure":
-            return "branch update rejected; inspect conflict and request Dependabot recreation", False
+            ask_dependabot_recreate(client, pr)
+            return "branch update rejected; asked Dependabot to recreate the PR on the current base", False
         if status_age(marker) < config["update_timeout_minutes"]:
             return "waiting for branch update", True
-        return "branch update timed out; request Dependabot recreation", False
+        ask_dependabot_recreate(client, pr)
+        return "branch update timed out; asked Dependabot to recreate the PR on the current base", False
 
     def mark(state):
         client.request(f"statuses/{head}", {
@@ -226,7 +229,8 @@ def update(client, config, pr, base):
     except HTTPError as error:
         if error.code == 422:
             mark("failure")
-            return "branch update rejected; inspect conflict and request Dependabot recreation", False
+            ask_dependabot_recreate(client, pr)
+            return "branch update rejected; asked Dependabot to recreate the PR on the current base", False
         if error.code in (403, 409):
             # A concurrent reconcile run (push and workflow_run triggers overlap) is
             # updating this branch right now; leave the marker pending, retry next cycle.
@@ -314,6 +318,21 @@ def publish_report(client, number, lines):
         client.request(f"issues/comments/{existing['id']}", {"body": body}, method="PATCH")
     else:
         client.request(path, {"body": body})
+
+
+def ask_dependabot_recreate(client, pr):
+    """Ask Dependabot to recreate a parked pull request on the current base.
+
+    GitHub refuses ``update-branch`` on conflicting branches and Dependabot does
+    not recreate them on its own, so without this command the PR stays parked
+    forever. Posted at most once per PR thanks to the marker in the comment body.
+    """
+    path = f"issues/{pr['number']}/comments"
+    already = any(REBASE_REQUEST in comment.get("body", "")
+                  and comment["user"]["id"] == ACTIONS_BOT_ID
+                  for comment in client.pages(path))
+    if not already:
+        client.request(path, {"body": f"{REBASE_REQUEST}\n@dependabot rebase"})
 
 
 def approve_action_required(client, report):
