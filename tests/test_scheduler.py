@@ -20,7 +20,7 @@ CONFIG = {
 
 def pr(number, group="production-patch-a1b2c3d4", user=BOT_ID):
     return {
-        "number": number, "draft": False, "base": {"ref": "trunk"},
+        "number": number, "draft": False, "base": {"ref": "trunk", "sha": BASE},
         "user": {"id": user, "login": "dependabot[bot]"},
         "created_at": f"2026-01-{number:02d}T00:00:00Z",
         "head": {"ref": f"dependabot/gomod/{group}", "repo": {"full_name": REPO},
@@ -131,7 +131,7 @@ class ReconcileTests(unittest.TestCase):
         self.assertIn(f"statuses/{'1' * 40}", [p for p, _ in github.writes])
 
     @patch("scheduler.sleep")
-    def test_rejected_update_asks_dependabot_to_recreate(self, _sleep):
+    def test_rejected_update_closes_the_conflicted_pr(self, _sleep):
         class ConflictingGitHub(FakeGitHub):
             def request(self, path, body=None, **kwargs):
                 if path == "pulls/1/update-branch":
@@ -140,13 +140,14 @@ class ReconcileTests(unittest.TestCase):
 
         github = ConflictingGitHub([pr(1), pr(2)], behind=("1", "2"))
         report = self.reconcile(github)
-        self.assertIn("asked Dependabot to recreate", report)
+        self.assertIn("closed the conflicted PR", report)
         comments = [body for path, body in github.writes if path == "issues/1/comments"]
         self.assertEqual(len(comments), 1)
-        self.assertIn("@dependabot rebase", comments[0]["body"])
+        self.assertIn("conflicts with", comments[0]["body"])
+        self.assertIn(("pulls/1", {"state": "closed"}), github.writes)
 
     @patch("scheduler.sleep")
-    def test_parked_pr_with_failure_marker_is_asked_once(self, _sleep):
+    def test_parked_pr_with_failure_marker_is_closed_once(self, _sleep):
         marker = {"context": MARKER, "state": "failure", "description": BASE,
                   "creator": {"id": ACTIONS_BOT_ID}, "updated_at": "2026-01-22T00:00:00Z"}
 
@@ -158,16 +159,18 @@ class ReconcileTests(unittest.TestCase):
 
         github = ParkedGitHub([pr(1), pr(2)], behind=("1", "2"))
         report = self.reconcile(github)
-        self.assertIn("asked Dependabot to recreate", report)
+        self.assertIn("closed the conflicted PR", report)
         [comment] = [body for path, body in github.writes if path == "issues/1/comments"]
-        self.assertIn("@dependabot rebase", comment["body"])
+        self.assertIn("conflicts with", comment["body"])
+        self.assertIn(("pulls/1", {"state": "closed"}), github.writes)
 
+        # A second cycle with the comment already present closes without re-commenting.
         github = ParkedGitHub([pr(1), pr(2)], behind=("1", "2"), comments={
-            "issues/1/comments": [{"user": {"id": ACTIONS_BOT_ID},
-                                   "body": "autorepo: asked Dependabot to recreate this PR on the current base\n@dependabot rebase"}],
+            "issues/1/comments": [{"user": {"id": ACTIONS_BOT_ID}, "body": comment["body"]}],
         })
         self.reconcile(github)
         self.assertNotIn("issues/1/comments", [p for p, _ in github.writes])
+        self.assertIn(("pulls/1", {"state": "closed"}), github.writes)
 
     @patch("scheduler.sleep")
     def test_dispatches_validation_for_updated_head_in_same_run(self, _sleep):
