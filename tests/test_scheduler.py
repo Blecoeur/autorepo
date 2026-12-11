@@ -173,6 +173,23 @@ class ReconcileTests(unittest.TestCase):
         self.assertIn(("pulls/1", {"state": "closed"}), github.writes)
 
     @patch("scheduler.sleep")
+    def test_rejected_update_with_moved_head_does_not_close(self, _sleep):
+        class ConflictingGitHub(FakeGitHub):
+            def request(self, path, body=None, **kwargs):
+                if path == "pulls/1/update-branch":
+                    raise HTTPError("422", 422, "Unprocessable Entity", None, None)
+                if path == "pulls/1" and body is None:
+                    return {**pr(1), "state": "open", "head": {"ref": "dependabot/gomod/production-patch-a1b2c3d4",
+                                                                "repo": {"full_name": REPO}, "sha": "a" * 40}}
+                return super().request(path, body, **kwargs)
+
+        github = ConflictingGitHub([pr(1), pr(2)], behind=("1", "2"))
+        report = self.reconcile(github)
+        self.assertIn("conflicted PR state changed", report)
+        self.assertNotIn(("pulls/1", {"state": "closed"}), github.writes)
+        self.assertNotIn("issues/1/comments", [p for p, _ in github.writes])
+
+    @patch("scheduler.sleep")
     def test_dispatches_validation_for_updated_head_in_same_run(self, _sleep):
         candidate = pr(1)
         refreshed = {**candidate, "state": "open", "head": {**candidate["head"], "sha": "a" * 40}}

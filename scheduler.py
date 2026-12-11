@@ -219,14 +219,16 @@ def close_conflicted_pr(client, pr, branch, base, report):
             f"`{branch}` at `{base}` and cannot be updated in place. Dependabot "
             f"will recreate the PR on the current base if the update is still "
             f"applicable.")
+    current = client.request(f"pulls/{number}")
+    # Note: the PR's base.sha is not compared — GitHub leaves it stale on
+    # conflicted PRs, while the branch head is authoritative here.
+    if (current["state"] != "open" or not eligible(current, client.repository, branch)
+            or current["head"]["sha"] != head
+            or client.request(f"branches/{quote(branch, safe='')}")["commit"]["sha"] != base):
+        report(f"PR #{number}: conflicted PR state changed; will re-check on the next reconciliation.")
+        return False
     has_comment = any(comment["user"]["id"] == ACTIONS_BOT_ID and comment["body"] == body
                       for comment in client.pages(comments_path))
-    current = client.request(f"pulls/{number}")
-    if (current["state"] != "open" or not eligible(current, client.repository, branch)
-            or current["head"]["sha"] != head or current["base"]["sha"] != base
-            or client.request(f"branches/{quote(branch, safe='')}")["commit"]["sha"] != base):
-        report(f"PR #{number}: conflicted PR could not be confirmed on the current head and base.")
-        return True
     if not has_comment:
         client.request(comments_path, {"body": body})
     client.request(f"pulls/{number}", {"state": "closed"}, method="PATCH")
@@ -241,8 +243,9 @@ def update(client, config, pr, base, branch, report):
                    s["description"] == base and s["creator"]["id"] == ACTIONS_BOT_ID), None)
     if marker:
         if marker["state"] == "failure":
-            close_conflicted_pr(client, pr, branch, base, report)
-            return "branch update rejected; closed the conflicted PR so Dependabot can recreate it on the current base", False
+            if close_conflicted_pr(client, pr, branch, base, report):
+                return "branch update rejected; closed the conflicted PR so Dependabot can recreate it on the current base", False
+            return "branch update rejected; conflicted PR state changed, will re-check next cycle", False
         if status_age(marker) < config["update_timeout_minutes"]:
             return "waiting for branch update", True
         ask_dependabot_recreate(client, pr)
@@ -259,8 +262,9 @@ def update(client, config, pr, base, branch, report):
     except HTTPError as error:
         if error.code == 422:
             mark("failure")
-            close_conflicted_pr(client, pr, branch, base, report)
-            return "branch update rejected; closed the conflicted PR so Dependabot can recreate it on the current base", False
+            if close_conflicted_pr(client, pr, branch, base, report):
+                return "branch update rejected; closed the conflicted PR so Dependabot can recreate it on the current base", False
+            return "branch update rejected; conflicted PR state changed, will re-check next cycle", False
         if error.code in (403, 409):
             # A concurrent reconcile run (push and workflow_run triggers overlap) is
             # updating this branch right now; leave the marker pending, retry next cycle.
