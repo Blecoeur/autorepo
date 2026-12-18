@@ -1,0 +1,28 @@
+version: 2
+# Dogfood: autorepo maintains this repository too. Group names map to the
+# priorities in .github/autorepo.json (security -> P4, python -> P5,
+# actions -> P6). The uv ecosystem updates repair/pyproject.toml together
+# with repair/uv.lock.
+updates:
+  - package-ecosystem: uv
+    directory: '/repair'
+    schedule:
+      interval: daily
+    groups:
+      security:
+        applies-to: security-updates
+        patterns: ['*']
+      python:
+        applies-to: version-updates
+        patterns: ['*']
+  - package-ecosystem: github-actions
+    directory: '/'
+    schedule:
+      interval: daily
+    groups:
+      security:
+        applies-to: security-updates
+        patterns: ['*']
+      actions:
+        applies-to: version-updates
+        patterns: ['*']

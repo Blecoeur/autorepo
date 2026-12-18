@@ -1,0 +1,39 @@
+# Dogfood controller: autorepo maintains this repository. Wakeups are the
+# Tests workflow completing, pushes to main, a 15-minute schedule, and manual
+# dispatch. Set the repository variable AUTOREPO_AUTOMATIC=false to pause
+# automatic runs; manual dispatch stays available from the Actions tab.
+#
+# Pinned to the main SHA that contains the scheduler fixes (scoped
+# action_required approvals, stalled-update closure). Bump the pin to pick
+# up later scheduler changes.
+name: Autorepo
+on:
+  workflow_run:
+    workflows: [Tests]
+    types: [completed]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: write
+  pull-requests: write
+  statuses: write
+
+concurrency:
+  group: autorepo-controller
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      vars.AUTOREPO_AUTOMATIC != 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Reconcile maintenance backlog
+        uses: Blecoeur/autorepo@4949f25886eac31557c981ef288d72785371f04b # v1
