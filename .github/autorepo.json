@@ -1,0 +1,15 @@
+{
+  "branch": "main",
+  "validation_workflow": "test.yml",
+  "version_groups": {
+    "security": 4,
+    "python": 5,
+    "actions": 6
+  },
+  "retry_minutes": 15,
+  "max_attempts": 2,
+  "update_timeout_minutes": 60,
+  "pause_for_critical": false,
+  "publish_status": true,
+  "pr_report": true
+}
