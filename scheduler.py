@@ -18,7 +18,6 @@ SEVERITY = {"CRITICAL": 0, "HIGH": 1, "MODERATE": 2, "LOW": 3}
 MARKER = "autorepo/update"
 VALIDATION = "autorepo/validation"
 REPORT_MARKER = "<!-- autorepo-report -->"
-REBASE_REQUEST = "autorepo: asked Dependabot to recreate this PR on the current base"
 ACTIONS_BOT_ID = 41898282
 UPDATE_POLL_ATTEMPTS = 7
 UPDATE_POLL_SECONDS = 5
@@ -204,8 +203,8 @@ def status_age(item):
     return (datetime.now(timezone.utc) - datetime.fromisoformat(timestamp)).total_seconds() / 60
 
 
-def close_conflicted_pr(client, pr, branch, base, report):
-    """Close a PR whose branch update was rejected as conflicting.
+def close_conflicted_pr(client, pr, branch, base, report, reason=None):
+    """Close a PR whose branch update was rejected as conflicting or stalled.
 
     GitHub refuses ``update-branch`` on conflicting branches, and Dependabot
     ignores ``@dependabot`` commands posted by the workflow bot (the Actions
@@ -215,10 +214,10 @@ def close_conflicted_pr(client, pr, branch, base, report):
     """
     number, head = pr["number"], pr["head"]["sha"]
     comments_path = f"issues/{number}/comments"
-    body = (f"Closing this dependency update because `{head}` conflicts with "
-            f"`{branch}` at `{base}` and cannot be updated in place. Dependabot "
-            f"will recreate the PR on the current base if the update is still "
-            f"applicable.")
+    body = reason or (f"Closing this dependency update because `{head}` conflicts with "
+                      f"`{branch}` at `{base}` and cannot be updated in place. Dependabot "
+                      f"will recreate the PR on the current base if the update is still "
+                      f"applicable.")
     current = client.request(f"pulls/{number}")
     # Note: the PR's base.sha is not compared — GitHub leaves it stale on
     # conflicted PRs, while the branch head is authoritative here.
@@ -232,45 +231,64 @@ def close_conflicted_pr(client, pr, branch, base, report):
     if not has_comment:
         client.request(comments_path, {"body": body})
     client.request(f"pulls/{number}", {"state": "closed"}, method="PATCH")
-    report(f"PR #{number}: closed with a comment because the branch conflicts with {branch} ({base}).")
+    report(f"PR #{number}: closed with a comment; Dependabot can recreate it on {branch} ({base}).")
     return True
 
 
 def update(client, config, pr, base, branch, report):
     head = pr["head"]["sha"]
-    statuses = client.pages(f"commits/{head}/statuses")
-    marker = next((s for s in statuses if s["context"] == MARKER and
-                   s["description"] == base and s["creator"]["id"] == ACTIONS_BOT_ID), None)
-    if marker:
-        if marker["state"] == "failure":
-            if close_conflicted_pr(client, pr, branch, base, report):
-                return "branch update rejected; closed the conflicted PR so Dependabot can recreate it on the current base", False
-            return "branch update rejected; conflicted PR state changed, will re-check next cycle", False
-        if status_age(marker) < config["update_timeout_minutes"]:
-            return "waiting for branch update", True
-        ask_dependabot_recreate(client, pr)
-        return "branch update timed out; asked Dependabot to recreate the PR on the current base", False
+    statuses = list(client.pages(f"commits/{head}/statuses"))
+    markers = [s for s in statuses if s["context"] == MARKER
+               and s["description"] == base and s["creator"]["id"] == ACTIONS_BOT_ID]
+    marker = markers[0] if markers else None
 
     def mark(state):
         client.request(f"statuses/{head}", {
             "context": MARKER, "state": state, "description": base,
         })
 
-    mark("pending")
-    try:
-        client.request(f"pulls/{pr['number']}/update-branch", {"expected_head_sha": head}, method="PUT")
-    except HTTPError as error:
-        if error.code == 422:
-            mark("failure")
-            if close_conflicted_pr(client, pr, branch, base, report):
-                return "branch update rejected; closed the conflicted PR so Dependabot can recreate it on the current base", False
-            return "branch update rejected; conflicted PR state changed, will re-check next cycle", False
-        if error.code in (403, 409):
-            # A concurrent reconcile run (push and workflow_run triggers overlap) is
-            # updating this branch right now; leave the marker pending, retry next cycle.
-            return "branch update already in progress; retry next reconcile", True
-        raise
-    return "branch update requested", True
+    def request_update(message="branch update requested"):
+        mark("pending")
+        try:
+            client.request(f"pulls/{pr['number']}/update-branch", {"expected_head_sha": head}, method="PUT")
+        except HTTPError as error:
+            if error.code == 422:
+                mark("failure")
+                if close_conflicted_pr(client, pr, branch, base, report):
+                    return "branch update rejected; closed the conflicted PR so Dependabot can recreate it on the current base", False
+                return "branch update rejected; conflicted PR state changed, will re-check next cycle", False
+            if error.code in (403, 409):
+                # A concurrent reconcile run (push and workflow_run triggers overlap) is
+                # updating this branch right now; leave the marker pending, retry next cycle.
+                return "branch update already in progress; retry next reconcile", True
+            raise
+        return message, True
+
+    if not marker:
+        return request_update()
+    if marker["state"] == "failure":
+        if close_conflicted_pr(client, pr, branch, base, report):
+            return "branch update rejected; closed the conflicted PR so Dependabot can recreate it on the current base", False
+        return "branch update rejected; conflicted PR state changed, will re-check next cycle", False
+    if status_age(marker) < config["update_timeout_minutes"]:
+        return "waiting for branch update", True
+    # The update did not complete in time. Dependabot ignores @dependabot
+    # commands posted by the workflow bot, so asking for a recreate would park
+    # the PR forever: retry a healthy PR once, and close a conflicted or
+    # repeatedly stalled PR so Dependabot recreates it on the current base.
+    current = client.request(f"pulls/{pr['number']}")
+    if (current["state"] != "open" or not eligible(current, client.repository, branch)
+            or current["head"]["sha"] != head):
+        return "branch update timed out; PR state changed, will re-check next cycle", False
+    if current.get("mergeable_state") == "dirty" or len(markers) >= 2:
+        reason = (f"Closing this dependency update because the branch update for `{head}` "
+                  f"did not complete within {config['update_timeout_minutes']} minutes. "
+                  f"Dependabot will recreate the PR on the current base if the update is "
+                  f"still applicable.")
+        if close_conflicted_pr(client, current, branch, base, report, reason=reason):
+            return "branch update timed out; closed the PR so Dependabot can recreate it on the current base", False
+        return "branch update timed out; PR state changed, will re-check next cycle", False
+    return request_update("branch update timed out; retried the update on the healthy PR")
 
 
 def wait_for_updated_head(client, pr, branch, base):
@@ -354,34 +372,30 @@ def publish_report(client, number, lines):
         client.request(path, {"body": body})
 
 
-def ask_dependabot_recreate(client, pr):
-    """Ask Dependabot to recreate a parked pull request on the current base.
+def approve_action_required(client, report, branch):
+    """Approve pull_request runs waiting at action_required on managed PR heads.
 
-    GitHub refuses ``update-branch`` on conflicting branches and Dependabot does
-    not recreate them on its own, so without this command the PR stays parked
-    forever. Posted at most once per PR thanks to the marker in the comment body.
+    Repair patches and branch updates are pushed with GITHUB_TOKEN
+    (github-actions[bot]), and the repository's first-time-contributor approval
+    setting pauses the runs those pushes trigger. Approving them here keeps the
+    loop autonomous; every required check still runs before a merge is accepted.
+    Runs on any other branch — in particular outside contributors' fork pull
+    requests — are left for human approval.
     """
-    path = f"issues/{pr['number']}/comments"
-    already = any(REBASE_REQUEST in comment.get("body", "")
-                  and comment["user"]["id"] == ACTIONS_BOT_ID
-                  for comment in client.pages(path))
-    if not already:
-        client.request(path, {"body": f"{REBASE_REQUEST}\n@dependabot rebase"})
-
-
-def approve_action_required(client, report):
-    """Approve pull_request runs waiting at action_required.
-
-    Repair patches are pushed with GITHUB_TOKEN (github-actions[bot]), and the
-    repository's first-time-contributor approval setting pauses the runs those
-    pushes trigger. Approving them here keeps the loop autonomous; every
-    required check still runs before a merge is accepted.
-    """
+    managed = {}
+    for pr in client.pages("pulls", state="open", base=branch):
+        if eligible(pr, client.repository, branch):
+            managed[pr["head"]["ref"]] = pr["head"]["sha"]
     approved = []
     for run in client.pages("actions/runs", key="workflow_runs", filter="all", event="pull_request"):
-        if run.get("conclusion") == "action_required":
-            client.request(f"actions/runs/{run['id']}/approve", method="POST")
-            approved.append(run["id"])
+        if run.get("conclusion") != "action_required":
+            continue
+        if (run.get("head_repository") or {}).get("full_name") != client.repository:
+            continue
+        if managed.get(run.get("head_branch")) != run.get("head_sha"):
+            continue
+        client.request(f"actions/runs/{run['id']}/approve", method="POST")
+        approved.append(run["id"])
     for run_id in approved:
         report(f"Approved workflow run {run_id} that was waiting at action_required.")
     return approved
@@ -593,7 +607,7 @@ def _reconcile(client, config, alerts, report, protection_client=None):
                                          branch=branch, event="workflow_dispatch", status=status)
                    if r["display_title"].startswith("Autorepo #")), None)
 
-    approve_action_required(client, report)
+    approve_action_required(client, report, branch)
 
     by_pr = defaultdict(list)
     for alert in alerts or []:
