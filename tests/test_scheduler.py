@@ -768,18 +768,106 @@ class AutoMergePolicyTests(unittest.TestCase):
         self.assertFalse(github.writes)
 
 
+class UpdateTimeoutTests(unittest.TestCase):
+    def reconcile(self, github, config=CONFIG):
+        messages = []
+        reconcile(github, config, (), messages.append)
+        return "\n".join(messages)
+
+    def stale_marker(self, state="pending"):
+        return {"context": MARKER, "state": state, "description": BASE,
+                "creator": {"id": ACTIONS_BOT_ID}, "updated_at": "2020-01-01T00:00:00Z"}
+
+    @patch("scheduler.sleep")
+    def test_timed_out_update_on_a_healthy_pr_is_retried_once(self, _sleep):
+        marker = self.stale_marker()
+
+        class StalledGitHub(FakeGitHub):
+            def pages(self, path, **query):
+                if path.endswith("/statuses"):
+                    return iter([marker])
+                return super().pages(path, **query)
+
+        github = StalledGitHub([pr(1)], behind=("1",))
+        report = self.reconcile(github)
+        self.assertIn("retried the update on the healthy PR", report)
+        self.assertIn("branch update not confirmed", report)
+        self.assertEqual([p for p, _ in github.writes],
+                         [f"statuses/{'1' * 40}", "pulls/1/update-branch"])
+
+    @patch("scheduler.sleep")
+    def test_timed_out_update_on_a_conflicted_pr_is_closed(self, _sleep):
+        marker = self.stale_marker()
+
+        class DirtyGitHub(FakeGitHub):
+            def pages(self, path, **query):
+                if path.endswith("/statuses"):
+                    return iter([marker])
+                return super().pages(path, **query)
+
+            def request(self, path, body=None, **kwargs):
+                if path == "pulls/1" and body is None:
+                    return {**pr(1), "state": "open", "mergeable_state": "dirty"}
+                return super().request(path, body, **kwargs)
+
+        github = DirtyGitHub([pr(1)], behind=("1",))
+        report = self.reconcile(github)
+        self.assertIn("closed the PR so Dependabot can recreate it", report)
+        [comment] = [body for path, body in github.writes if path == "issues/1/comments"]
+        self.assertIn("did not complete within 60 minutes", comment["body"])
+        self.assertIn(("pulls/1", {"state": "closed"}), github.writes)
+        self.assertNotIn("pulls/1/update-branch", [p for p, _ in github.writes])
+
+    @patch("scheduler.sleep")
+    def test_second_consecutive_timeout_closes_a_healthy_pr(self, _sleep):
+        markers = [self.stale_marker(), self.stale_marker()]
+
+        class StalledGitHub(FakeGitHub):
+            def pages(self, path, **query):
+                if path.endswith("/statuses"):
+                    return iter(markers)
+                return super().pages(path, **query)
+
+        github = StalledGitHub([pr(1)], behind=("1",))
+        report = self.reconcile(github)
+        self.assertIn("closed the PR so Dependabot can recreate it", report)
+        self.assertIn(("pulls/1", {"state": "closed"}), github.writes)
+        self.assertNotIn("pulls/1/update-branch", [p for p, _ in github.writes])
+
+    @patch("scheduler.sleep")
+    def test_timed_out_update_with_a_moved_head_is_left_alone(self, _sleep):
+        marker = self.stale_marker()
+
+        class MovedGitHub(FakeGitHub):
+            def pages(self, path, **query):
+                if path.endswith("/statuses"):
+                    return iter([marker])
+                return super().pages(path, **query)
+
+            def request(self, path, body=None, **kwargs):
+                if path == "pulls/1" and body is None:
+                    return {**pr(1), "state": "open",
+                            "head": {**pr(1)["head"], "sha": "a" * 40}}
+                return super().request(path, body, **kwargs)
+
+        github = MovedGitHub([pr(1)], behind=("1",))
+        report = self.reconcile(github)
+        self.assertIn("PR state changed", report)
+        self.assertFalse(github.writes)
+
+
 class ApproveActionRequiredTests(unittest.TestCase):
-    def test_only_action_required_pull_request_runs_are_approved(self):
+    def approve(self, runs, pulls=(pr(1),)):
         from scheduler import approve_action_required
-        runs = [
-            {"id": 1, "event": "pull_request", "conclusion": "action_required"},
-            {"id": 2, "event": "pull_request", "conclusion": "success"},
-            {"id": 3, "event": "pull_request", "conclusion": None, "status": "in_progress"},
-        ]
         posted = []
 
         class Fake:
+            repository = REPO
+
             def pages(self, path, **query):
+                if path == "pulls":
+                    assert query.get("state") == "open"
+                    return iter(pulls)
                 assert path == "actions/runs"
                 assert query.get("event") == "pull_request"
                 return iter(runs)
@@ -790,22 +878,55 @@ class ApproveActionRequiredTests(unittest.TestCase):
                 return None
 
         lines = []
-        approved = approve_action_required(Fake(), lines.append)
+        approved = approve_action_required(Fake(), lines.append, "trunk")
+        return approved, posted, lines
+
+    def run_on_managed_head(self, run_id, conclusion="action_required", **overrides):
+        candidate = pr(1)
+        return {"id": run_id, "event": "pull_request", "conclusion": conclusion,
+                "head_branch": candidate["head"]["ref"], "head_sha": candidate["head"]["sha"],
+                "head_repository": {"full_name": REPO}, **overrides}
+
+    def test_action_required_run_on_a_managed_pr_head_is_approved(self):
+        approved, posted, lines = self.approve([
+            self.run_on_managed_head(1),
+            self.run_on_managed_head(2, conclusion="success"),
+            self.run_on_managed_head(3, conclusion=None, status="in_progress"),
+        ])
         self.assertEqual(approved, [1])
         self.assertEqual(posted, ["actions/runs/1/approve"])
         self.assertEqual(lines, ["Approved workflow run 1 that was waiting at action_required."])
 
+    def test_fork_pull_request_runs_are_left_for_human_approval(self):
+        approved, posted, _ = self.approve([
+            self.run_on_managed_head(1, head_repository={"full_name": "intruder/fork"}),
+        ])
+        self.assertEqual(approved, [])
+        self.assertEqual(posted, [])
+
+    def test_runs_on_unmanaged_branches_or_stale_heads_are_not_approved(self):
+        approved, posted, _ = self.approve([
+            self.run_on_managed_head(1, head_branch="dependabot/gomod/other-group-a1b2c3d"),
+            self.run_on_managed_head(2, head_sha="f" * 40),
+            self.run_on_managed_head(3, head_branch="feature/work"),
+        ])
+        self.assertEqual(approved, [])
+        self.assertEqual(posted, [])
+
+    def test_runs_on_closed_or_untrusted_prs_are_not_approved(self):
+        approved, posted, _ = self.approve(
+            [self.run_on_managed_head(1)],
+            pulls=[pr(1, user=42)],
+        )
+        self.assertEqual(approved, [])
+        self.assertEqual(posted, [])
+
     def test_nothing_to_approve_is_a_no_op(self):
-        from scheduler import approve_action_required
-
-        class Fake:
-            def pages(self, path, **query):
-                return iter([{"id": 9, "event": "pull_request", "conclusion": "failure"}])
-
-            def request(self, path, body=None, **kwargs):
-                raise AssertionError(path)
-
-        self.assertEqual(approve_action_required(Fake(), lambda line: None), [])
+        approved, posted, _ = self.approve([
+            {"id": 9, "event": "pull_request", "conclusion": "failure"},
+        ])
+        self.assertEqual(approved, [])
+        self.assertEqual(posted, [])
 
 
 class RepairAdvisoriesDispatchTests(unittest.TestCase):
