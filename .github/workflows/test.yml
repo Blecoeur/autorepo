@@ -1,12 +1,71 @@
 name: Tests
-on: [push, pull_request]
+run-name: >-
+    ${{ inputs.pr != '' && format('Autorepo #{0} {1} {2} {3}', inputs.pr, inputs.head, inputs.base, inputs.key) || github.event.head_commit.message || github.event.pull_request.title || 'Tests' }}
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Dependabot pull request number
+        type: string
+      head:
+        description: Exact candidate commit
+        type: string
+      base:
+        description: Exact base commit
+        type: string
+      advisories:
+        description: Advisory IDs to verify
+        type: string
+      key:
+        description: Validation key
+        type: string
+
 permissions:
   contents: read
+
 jobs:
+  validation-request:
+    if: github.event_name == 'workflow_dispatch' && inputs.pr != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: Blecoeur/autorepo/validate@4949f25886eac31557c981ef288d72785371f04b # v1
+        with:
+          branch: main
+          pr: ${{ inputs.pr }}
+          head: ${{ inputs.head }}
+          base: ${{ inputs.base }}
+          advisories: ${{ inputs.advisories }}
+          key: ${{ inputs.key }}
+      - name: Verify validation scripts are unchanged
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ inputs.base }}
+          HEAD_SHA: ${{ inputs.head }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA?per_page=1" |
+            jq -e '.files | length > 0 and length < 300 and all(.[];
+              ([.filename, .previous_filename // ""] | all(.[];
+                (startswith(".github/workflows/") or
+                startswith("tests/")) | not)))'
+
   unit:
+    needs: validation-request
+    if: >-
+      ${{ !cancelled() && (
+        (inputs.pr != '' && needs.validation-request.result == 'success') ||
+        inputs.pr == ''
+      ) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.head || github.sha }}
           persist-credentials: false
       - run: python3 -m unittest discover -s tests -v
