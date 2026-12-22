@@ -24,7 +24,7 @@ Supervised review is the default. Optional auto-merge requires verified commits 
 }
 ```
 
-The controller re-reads the PR and default branch before asking GitHub to merge the verified head. GitHub's strict checks must be configured and enforced on the actual PR. Dispatch results in GitHub are normally associated with the workflow revision. A project that suppresses full PR CI can use `publish_status` and require the `autorepo/validation` status from GitHub Actions after verifying the live workflow and strict branch protection. Review security updates, major changes, workflow edits, and manifest edits manually. Caveats and setup details are described in [GitHub's branch protection documentation](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches).
+The controller re-reads the PR and default branch before asking GitHub to merge the verified head. GitHub's strict checks must be configured and enforced on the actual PR. Dispatch results in GitHub are normally associated with the workflow revision. A project that suppresses full PR CI can use `publish_status` and require the `autorepo/validation` status from GitHub Actions after verifying the live workflow and strict branch protection. Review security updates, major changes, workflow edits beyond pure action pin bumps, and manifest edits manually. Caveats and setup details are described in [GitHub's branch protection documentation](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches).
 
 ## Mistral Vibe repair
 

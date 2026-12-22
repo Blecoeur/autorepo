@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from unittest.mock import patch
 
 from scheduler import (ACTIONS_BOT_ID, BOT_ID, MARKER, REPORT_MARKER, GitHub, auto_merge,
-                       identity, policy, queue_repair, reconcile, target_key)
+                       identity, pin_only_workflow_diff, policy, queue_repair, reconcile, target_key)
 from validate.verify import verify
 
 BASE = "b" * 40
@@ -660,7 +660,7 @@ class AutoMergePolicyTests(unittest.TestCase):
         return {**CONFIG, "merge": {"method": "squash", "required_checks": ["CI"],
                                     "lockfiles": ["go.sum"]}}
 
-    def github(self, files, commits, repair_policy=None):
+    def github(self, files, commits, repair_policy=None, patches=None):
         class MergeGitHub(FakeGitHub):
             def __init__(self):
                 candidate = pr(1)
@@ -677,6 +677,9 @@ class AutoMergePolicyTests(unittest.TestCase):
                 return iter([])
 
             def request(self, path, body=None, **kwargs):
+                if path.startswith("compare/") and patches is not None:
+                    return {"files": [{"filename": name, "patch": patch}
+                                      for name, patch in patches.items()]}
                 if path.startswith("contents/.github/autorepo-repair.json"):
                     if repair_policy is None:
                         raise HTTPError("404", 404, "Not Found", None, None)
@@ -766,6 +769,77 @@ class AutoMergePolicyTests(unittest.TestCase):
         state = auto_merge(github, self.protection(), self.config(), self.merged_pr(), BASE, 4)
         self.assertIn("trusted apply-bot commit", state)
         self.assertFalse(github.writes)
+
+    PIN_PATCH = ("@@ -113,7 +113,7 @@ jobs:\n"
+                 "                   path: patch\n"
+                 "-              uses: Blecoeur/autorepo/apply@d9c34a0e623cfe6abb2229900091de2dc8a8fe3d # v1\n"
+                 "+              uses: Blecoeur/autorepo/apply@4949f25886eac31557c981ef288d72785371f04b # v1\n"
+                 "               with:\n")
+
+    def test_action_pin_bump_merges_when_green(self):
+        github = self.github([self.file(".github/workflows/ci.yml")], [self.commit(BOT_ID)],
+                             patches={".github/workflows/ci.yml": self.PIN_PATCH})
+        state = auto_merge(github, self.protection(), self.config(), self.merged_pr(), BASE, 4)
+        self.assertEqual(state, "merged")
+
+    def test_workflow_change_beyond_pins_stays_supervised(self):
+        policy = {"enabled": True, "blocked_paths": [".github/**"]}
+        patch = self.PIN_PATCH + "+              run: echo pwned\n"
+        github = self.github([self.file(".github/workflows/ci.yml")], [self.commit(BOT_ID)],
+                             repair_policy=policy, patches={".github/workflows/ci.yml": patch})
+        state = auto_merge(github, self.protection(), self.config(), self.merged_pr(), BASE, 4)
+        self.assertIn("outside the approved surface", state)
+        self.assertFalse(github.writes)
+
+    def test_pin_bump_with_an_apply_bot_commit_stays_supervised(self):
+        policy = {"enabled": True, "blocked_paths": [".github/**"]}
+        github = self.github([self.file(".github/workflows/ci.yml")],
+                             [self.commit(BOT_ID), self.commit(ACTIONS_BOT_ID)],
+                             repair_policy=policy, patches={".github/workflows/ci.yml": self.PIN_PATCH})
+        state = auto_merge(github, self.protection(), self.config(), self.merged_pr(), BASE, 4)
+        self.assertIn("outside the approved surface", state)
+        self.assertFalse(github.writes)
+
+    def test_pin_bump_with_a_non_workflow_extra_stays_supervised(self):
+        github = self.github([self.file(".github/workflows/ci.yml"), self.file("src/client.ts")],
+                             [self.commit(BOT_ID)],
+                             patches={".github/workflows/ci.yml": self.PIN_PATCH})
+        state = auto_merge(github, self.protection(), self.config(), self.merged_pr(), BASE, 4)
+        self.assertIn("blocked", state)
+        self.assertFalse(github.writes)
+
+    def test_pin_bump_without_a_compare_patch_stays_supervised(self):
+        policy = {"enabled": True, "blocked_paths": [".github/**"]}
+        github = self.github([self.file(".github/workflows/ci.yml")], [self.commit(BOT_ID)],
+                             repair_policy=policy, patches={})
+        state = auto_merge(github, self.protection(), self.config(), self.merged_pr(), BASE, 4)
+        self.assertIn("outside the approved surface", state)
+        self.assertFalse(github.writes)
+
+
+class PinOnlyWorkflowDiffTests(unittest.TestCase):
+    def test_accepts_a_real_dependabot_pin_patch(self):
+        patch = ("@@ -60,7 +60,7 @@ steps:\n"
+                 "-    uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\n"
+                 "+    uses: actions/checkout@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v8\n")
+        self.assertTrue(pin_only_workflow_diff(patch))
+
+    def test_rejects_a_missing_patch(self):
+        self.assertFalse(pin_only_workflow_diff(None))
+        self.assertFalse(pin_only_workflow_diff(""))
+
+    def test_rejects_a_context_only_patch(self):
+        self.assertFalse(pin_only_workflow_diff("@@ -1,2 +1,2 @@\n context\n"))
+
+    def test_rejects_any_non_pin_change(self):
+        patch = ("@@ -60,7 +60,7 @@ steps:\n"
+                 "-    uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\n"
+                 "+    uses: actions/checkout@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v8\n"
+                 "+    run: echo pwned\n")
+        self.assertFalse(pin_only_workflow_diff(patch))
+
+    def test_rejects_a_pin_lookalike_without_a_ref(self):
+        self.assertFalse(pin_only_workflow_diff("+    uses: ./local/action\n"))
 
 
 class UpdateTimeoutTests(unittest.TestCase):

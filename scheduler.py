@@ -26,6 +26,7 @@ SUPPORTED_LOCKFILES = {
     "poetry.lock", "uv.lock", "Pipfile.lock", "Gemfile.lock", "go.sum", "composer.lock",
 }
 SHA = re.compile(r"[0-9a-f]{40}")
+PIN_LINE = re.compile(r"[+-]\s*uses:\s*\S+@\S+(\s+#.*)?")
 ALERT_QUERY = """
 query($owner: String!, $name: String!, $after: String) {
   repository(owner: $owner, name: $name) {
@@ -451,13 +452,40 @@ def base_green(client, branch, validation, base):
     return client.request(f"compare/{base}...{head}").get("status") in ("ahead", "identical")
 
 
+def pin_only_workflow_diff(patch):
+    """True when a compare patch only adds/removes action pin (`uses:`) lines.
+
+    The compare API patch carries hunk headers and content lines only, so any
+    added or removed line that is not a pin update fails the check closed.
+    """
+    lines = [line for line in (patch or "").splitlines() if line[:1] in ("+", "-")]
+    return bool(lines) and all(PIN_LINE.fullmatch(line) for line in lines)
+
+
+def action_pin_bump(client, base, head, extra, commits):
+    """True when every extra file is a workflow file whose diff only bumps
+    action pins, pushed by verified Dependabot commits alone.
+
+    In-place repairs never qualify: an apply-bot commit keeps the ordinary
+    blocked-path policy, which keeps `.github/**` out of reach.
+    """
+    if not extra or any((c.get("author") or {}).get("id") != BOT_ID for c in commits):
+        return False
+    if any(not name.startswith(".github/workflows/") for name in extra):
+        return False
+    comparison = client.request(f"compare/{base}...{head}")
+    patches = {f.get("filename"): f.get("patch") for f in comparison.get("files") or []}
+    return all(pin_only_workflow_diff(patches.get(name)) for name in extra)
+
+
 def auto_merge(client, protection_client, config, pr, base, rank):
     """GitHub enforces strict required checks at the moment it accepts the merge.
 
     Any eligible managed PR may merge when green — patch, minor, security AND
     major updates are not a supervised-only class. Application-file changes
     are accepted only when they come from an in-place repair pushed by the
-    trusted apply bot and touch no blocked path.
+    trusted apply bot and touch no blocked path. Workflow-file changes are
+    accepted only as pure action pin bumps from Dependabot commits.
     """
     merge = config.get("merge")
     if not merge:
@@ -495,9 +523,11 @@ def auto_merge(client, protection_client, config, pr, base, rank):
         not trusted_commit(c) for c in commits
     )):
         return "automatic merge blocked: changes lack verified commit provenance"
-    if extra:
+    if extra and not action_pin_bump(client, base, head, extra, commits):
         # In-place repair: application fixes are mergeable only when pushed by
-        # the trusted apply bot and no blocked path is touched.
+        # the trusted apply bot and no blocked path is touched. Pure action pin
+        # bumps (workflow `uses:` lines only, Dependabot commits alone) were
+        # already accepted above and never reach this policy.
         blocked_paths = (repair_policy(client, base) or {}).get("blocked_paths") or []
         if not blocked_paths or any(fnmatchcase(name, pat) for name in extra for pat in blocked_paths):
             return "automatic merge blocked: repair touches paths outside the approved surface"
