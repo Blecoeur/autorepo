@@ -27,6 +27,11 @@ SUPPORTED_LOCKFILES = {
 }
 SHA = re.compile(r"[0-9a-f]{40}")
 PIN_LINE = re.compile(r"[+-]\s*uses:\s*\S+@\S+(\s+#.*)?")
+DOCKER_PIN_LINE = re.compile(
+    r"[+-]\s*FROM\s+(--platform=\S+\s+)?\S+[@:]\S+(\s+AS\s+\S+)?\s*(#.*)?", re.IGNORECASE)
+MUTABLE_MANIFEST_SECTIONS = {
+    "dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "overrides",
+}
 ALERT_QUERY = """
 query($owner: String!, $name: String!, $after: String) {
   repository(owner: $owner, name: $name) {
@@ -462,20 +467,72 @@ def pin_only_workflow_diff(patch):
     return bool(lines) and all(PIN_LINE.fullmatch(line) for line in lines)
 
 
-def action_pin_bump(client, base, head, extra, commits):
-    """True when every extra file is a workflow file whose diff only bumps
-    action pins, pushed by verified Dependabot commits alone.
+def docker_pin_only_diff(patch):
+    """True when a patch only adds/removes Dockerfile FROM image pin lines.
+
+    The image reference must carry a pin (`@sha256:…` digest or `:tag`); any
+    other added or removed line fails the check closed.
+    """
+    lines = [line for line in (patch or "").splitlines() if line[:1] in ("+", "-")]
+    return bool(lines) and all(DOCKER_PIN_LINE.fullmatch(line) for line in lines)
+
+
+def manifest_dependency_bump_only(before, after, mutable=False):
+    """True when two parsed package.json documents differ only in version
+    values inside dependency maps (dependencies, devDependencies,
+    pnpm.overrides, …). Key sets must stay identical at every level and
+    anything outside a dependency map must be deeply equal, so scripts,
+    config, or dependency additions cannot smuggle through."""
+    if isinstance(before, dict) and isinstance(after, dict):
+        if set(before) != set(after):
+            return False
+        return all(manifest_dependency_bump_only(before[key], after[key],
+                                                  mutable or key in MUTABLE_MANIFEST_SECTIONS)
+                   for key in before)
+    if mutable:
+        return type(before) is type(after)
+    return type(before) is type(after) and before == after
+
+
+def manifest_bump_only(client, base, head, name):
+    """True when a package.json differs between base and head only in
+    dependency version values (structural check on the parsed documents)."""
+    try:
+        before = json.loads(base64.b64decode(
+            client.request(f"contents/{quote(name)}?ref={base}")["content"]))
+        after = json.loads(base64.b64decode(
+            client.request(f"contents/{quote(name)}?ref={head}")["content"]))
+    except (HTTPError, ValueError, KeyError, TypeError):
+        return False
+    return manifest_dependency_bump_only(before, after)
+
+
+def dependabot_native_bump(client, base, head, extra, commits):
+    """True when every extra file carries a Dependabot-native dependency bump
+    — workflow action pins, Dockerfile FROM pins, or manifest version bumps
+    verified structurally — pushed by verified Dependabot commits alone.
 
     In-place repairs never qualify: an apply-bot commit keeps the ordinary
     blocked-path policy, which keeps `.github/**` out of reach.
     """
     if not extra or any((c.get("author") or {}).get("id") != BOT_ID for c in commits):
         return False
-    if any(not name.startswith(".github/workflows/") for name in extra):
-        return False
     comparison = client.request(f"compare/{base}...{head}")
     patches = {f.get("filename"): f.get("patch") for f in comparison.get("files") or []}
-    return all(pin_only_workflow_diff(patches.get(name)) for name in extra)
+    for name in extra:
+        basename = PurePosixPath(name).name.lower()
+        if name.startswith(".github/workflows/"):
+            if not pin_only_workflow_diff(patches.get(name)):
+                return False
+        elif basename == "dockerfile" or basename.endswith(".dockerfile"):
+            if not docker_pin_only_diff(patches.get(name)):
+                return False
+        elif basename == "package.json":
+            if not manifest_bump_only(client, base, head, name):
+                return False
+        else:
+            return False
+    return True
 
 
 def auto_merge(client, protection_client, config, pr, base, rank):
@@ -484,8 +541,9 @@ def auto_merge(client, protection_client, config, pr, base, rank):
     Any eligible managed PR may merge when green — patch, minor, security AND
     major updates are not a supervised-only class. Application-file changes
     are accepted only when they come from an in-place repair pushed by the
-    trusted apply bot and touch no blocked path. Workflow-file changes are
-    accepted only as pure action pin bumps from Dependabot commits.
+    trusted apply bot and touch no blocked path. Dependabot-native bumps —
+    workflow action pins, Dockerfile FROM pins, and manifest version bumps
+    verified structurally — are accepted from Dependabot commits alone.
     """
     merge = config.get("merge")
     if not merge:
@@ -523,11 +581,11 @@ def auto_merge(client, protection_client, config, pr, base, rank):
         not trusted_commit(c) for c in commits
     )):
         return "automatic merge blocked: changes lack verified commit provenance"
-    if extra and not action_pin_bump(client, base, head, extra, commits):
+    if extra and not dependabot_native_bump(client, base, head, extra, commits):
         # In-place repair: application fixes are mergeable only when pushed by
-        # the trusted apply bot and no blocked path is touched. Pure action pin
-        # bumps (workflow `uses:` lines only, Dependabot commits alone) were
-        # already accepted above and never reach this policy.
+        # the trusted apply bot and no blocked path is touched. Dependabot-native
+        # bumps (action pins, FROM pins, manifest version bumps) were already
+        # accepted above and never reach this policy.
         blocked_paths = (repair_policy(client, base) or {}).get("blocked_paths") or []
         if not blocked_paths or any(fnmatchcase(name, pat) for name in extra for pat in blocked_paths):
             return "automatic merge blocked: repair touches paths outside the approved surface"
