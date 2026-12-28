@@ -905,6 +905,14 @@ class PinOnlyWorkflowDiffTests(unittest.TestCase):
     def test_rejects_a_pin_lookalike_without_a_ref(self):
         self.assertFalse(pin_only_workflow_diff("+    uses: ./local/action\n"))
 
+    def test_accepts_a_yaml_list_item_pin_line(self):
+        # Pins on `- uses:` list items (e.g. the validate action in test.yml)
+        # produce diff lines with two dashes; both must be accepted.
+        patch = ("@@ -35,7 +35,7 @@\n"
+                 "-      - uses: Blecoeur/autorepo/validate@4949f25886eac31557c981ef288d72785371f04b # v1\n"
+                 "+      - uses: Blecoeur/autorepo/validate@bfa4fc785ee5c0e91331a9363a56f25dd0cfc950 # v1\n")
+        self.assertTrue(pin_only_workflow_diff(patch))
+
 
 class DockerPinOnlyDiffTests(unittest.TestCase):
     def test_accepts_a_real_dependabot_digest_patch(self):
