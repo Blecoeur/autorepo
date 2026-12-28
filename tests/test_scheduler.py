@@ -6,7 +6,8 @@ from datetime import datetime, timezone
 from unittest.mock import patch
 
 from scheduler import (ACTIONS_BOT_ID, BOT_ID, MARKER, REPORT_MARKER, GitHub, auto_merge,
-                       identity, pin_only_workflow_diff, policy, queue_repair, reconcile, target_key)
+                       docker_pin_only_diff, identity, manifest_dependency_bump_only,
+                       pin_only_workflow_diff, policy, queue_repair, reconcile, target_key)
 from validate.verify import verify
 
 BASE = "b" * 40
@@ -660,7 +661,7 @@ class AutoMergePolicyTests(unittest.TestCase):
         return {**CONFIG, "merge": {"method": "squash", "required_checks": ["CI"],
                                     "lockfiles": ["go.sum"]}}
 
-    def github(self, files, commits, repair_policy=None, patches=None):
+    def github(self, files, commits, repair_policy=None, patches=None, manifests=None):
         class MergeGitHub(FakeGitHub):
             def __init__(self):
                 candidate = pr(1)
@@ -680,6 +681,12 @@ class AutoMergePolicyTests(unittest.TestCase):
                 if path.startswith("compare/") and patches is not None:
                     return {"files": [{"filename": name, "patch": patch}
                                       for name, patch in patches.items()]}
+                if manifests is not None and path.startswith("contents/"):
+                    name, _, ref = path[len("contents/"):].partition("?ref=")
+                    if name in manifests and ref in (BASE, "1" * 40):
+                        side = 0 if ref == BASE else 1
+                        content = base64.b64encode(json.dumps(manifests[name][side]).encode()).decode()
+                        return {"content": content}
                 if path.startswith("contents/.github/autorepo-repair.json"):
                     if repair_policy is None:
                         raise HTTPError("404", 404, "Not Found", None, None)
@@ -816,6 +823,63 @@ class AutoMergePolicyTests(unittest.TestCase):
         self.assertIn("outside the approved surface", state)
         self.assertFalse(github.writes)
 
+    DOCKER_PATCH = ("@@ -8,7 +8,7 @@\n"
+                    " # ---------- build ----------\n"
+                    "-FROM node@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS build\n"
+                    "+FROM node@sha256:92161bd46fb90ae229ff170d73c37f231bb152f52d2264b72b8ac5d00c760f21 AS build\n"
+                    "@@ -29,7 +29,7 @@\n"
+                    " # ---------- runtime ----------\n"
+                    "-FROM node@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f\n"
+                    "+FROM node@sha256:92161bd46fb90ae229ff170d73c37f231bb152f52d2264b72b8ac5d00c760f21\n")
+
+    def test_docker_pin_bump_merges_when_green(self):
+        github = self.github([self.file("Dockerfile")], [self.commit(BOT_ID)],
+                             patches={"Dockerfile": self.DOCKER_PATCH})
+        state = auto_merge(github, self.protection(), self.config(), self.merged_pr(), BASE, 4)
+        self.assertEqual(state, "merged")
+
+    def test_docker_change_beyond_pins_stays_supervised(self):
+        policy = {"enabled": True, "blocked_paths": [".github/**"]}
+        patch = self.DOCKER_PATCH + "+RUN echo pwned\n"
+        github = self.github([self.file("Dockerfile")], [self.commit(BOT_ID)],
+                             repair_policy=policy, patches={"Dockerfile": patch})
+        state = auto_merge(github, self.protection(), self.config(), self.merged_pr(), BASE, 4)
+        self.assertIn("blocked", state)
+        self.assertFalse(github.writes)
+
+    MANIFEST_BEFORE = {"name": "server", "scripts": {"build": "tsc"},
+                       "dependencies": {"axios": "^1.20.0"},
+                       "devDependencies": {"typescript": "^5.0.0"}}
+    MANIFEST_AFTER = {"name": "server", "scripts": {"build": "tsc"},
+                      "dependencies": {"axios": "^1.22.0"},
+                      "devDependencies": {"typescript": "^5.0.0"}}
+
+    def test_manifest_bump_merges_when_green(self):
+        github = self.github([self.file("packages/server/package.json"), self.file("go.sum")],
+                             [self.commit(BOT_ID)],
+                             manifests={"packages/server/package.json":
+                                        (self.MANIFEST_BEFORE, self.MANIFEST_AFTER)})
+        state = auto_merge(github, self.protection(), self.config(), self.merged_pr(), BASE, 4)
+        self.assertEqual(state, "merged")
+
+    def test_manifest_change_beyond_dependencies_stays_supervised(self):
+        after = {**self.MANIFEST_AFTER, "scripts": {"build": "tsc && echo pwned"}}
+        github = self.github([self.file("packages/server/package.json"), self.file("go.sum")],
+                             [self.commit(BOT_ID)],
+                             manifests={"packages/server/package.json": (self.MANIFEST_BEFORE, after)})
+        state = auto_merge(github, self.protection(), self.config(), self.merged_pr(), BASE, 4)
+        self.assertIn("blocked", state)
+        self.assertFalse(github.writes)
+
+    def test_manifest_key_addition_stays_supervised(self):
+        after = {**self.MANIFEST_AFTER, "dependencies": {"axios": "^1.22.0", "evil": "^1.0.0"}}
+        github = self.github([self.file("packages/server/package.json"), self.file("go.sum")],
+                             [self.commit(BOT_ID)],
+                             manifests={"packages/server/package.json": (self.MANIFEST_BEFORE, after)})
+        state = auto_merge(github, self.protection(), self.config(), self.merged_pr(), BASE, 4)
+        self.assertIn("blocked", state)
+        self.assertFalse(github.writes)
+
 
 class PinOnlyWorkflowDiffTests(unittest.TestCase):
     def test_accepts_a_real_dependabot_pin_patch(self):
@@ -840,6 +904,72 @@ class PinOnlyWorkflowDiffTests(unittest.TestCase):
 
     def test_rejects_a_pin_lookalike_without_a_ref(self):
         self.assertFalse(pin_only_workflow_diff("+    uses: ./local/action\n"))
+
+
+class DockerPinOnlyDiffTests(unittest.TestCase):
+    def test_accepts_a_real_dependabot_digest_patch(self):
+        patch = ("@@ -8,7 +8,7 @@\n"
+                 "-FROM node@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS build\n"
+                 "+FROM node@sha256:92161bd46fb90ae229ff170d73c37f231bb152f52d2264b72b8ac5d00c760f21 AS build\n"
+                 "@@ -29,7 +29,7 @@\n"
+                 "-FROM node@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f\n"
+                 "+FROM node@sha256:92161bd46fb90ae229ff170d73c37f231bb152f52d2264b72b8ac5d00c760f21\n")
+        self.assertTrue(docker_pin_only_diff(patch))
+
+    def test_accepts_a_tag_pin_bump(self):
+        self.assertTrue(docker_pin_only_diff("-FROM node:24-alpine\n+FROM node:26-alpine\n"))
+
+    def test_rejects_a_missing_patch(self):
+        self.assertFalse(docker_pin_only_diff(None))
+        self.assertFalse(docker_pin_only_diff(""))
+
+    def test_rejects_any_non_from_line(self):
+        patch = ("-FROM node@sha256:abc123\n"
+                 "+FROM node@sha256:def456\n"
+                 "+RUN echo pwned\n")
+        self.assertFalse(docker_pin_only_diff(patch))
+
+    def test_rejects_an_unpinned_image_reference(self):
+        self.assertFalse(docker_pin_only_diff("-FROM node\n+FROM node\n"))
+
+
+class ManifestDependencyBumpOnlyTests(unittest.TestCase):
+    def test_accepts_a_version_bump_in_dependencies(self):
+        before = {"dependencies": {"axios": "^1.20.0"}, "scripts": {"build": "tsc"}}
+        after = {"dependencies": {"axios": "^1.22.0"}, "scripts": {"build": "tsc"}}
+        self.assertTrue(manifest_dependency_bump_only(before, after))
+
+    def test_accepts_dev_and_peer_dependency_bumps(self):
+        before = {"devDependencies": {"typescript": "^5.0.0"},
+                  "peerDependencies": {"react": "^18.0.0"}}
+        after = {"devDependencies": {"typescript": "^5.4.0"},
+                 "peerDependencies": {"react": "^18.3.0"}}
+        self.assertTrue(manifest_dependency_bump_only(before, after))
+
+    def test_accepts_a_pnpm_overrides_bump(self):
+        before = {"pnpm": {"overrides": {"axios": "^1.20.0"}}, "name": "root"}
+        after = {"pnpm": {"overrides": {"axios": "^1.22.0"}}, "name": "root"}
+        self.assertTrue(manifest_dependency_bump_only(before, after))
+
+    def test_rejects_a_scripts_change(self):
+        before = {"scripts": {"build": "tsc"}, "dependencies": {"axios": "^1.20.0"}}
+        after = {"scripts": {"build": "tsc && echo pwned"}, "dependencies": {"axios": "^1.22.0"}}
+        self.assertFalse(manifest_dependency_bump_only(before, after))
+
+    def test_rejects_a_dependency_addition(self):
+        before = {"dependencies": {"axios": "^1.20.0"}}
+        after = {"dependencies": {"axios": "^1.22.0", "evil": "^1.0.0"}}
+        self.assertFalse(manifest_dependency_bump_only(before, after))
+
+    def test_rejects_a_top_level_key_addition(self):
+        before = {"name": "server", "dependencies": {"axios": "^1.20.0"}}
+        after = {"name": "server", "dependencies": {"axios": "^1.22.0"}, "evil": True}
+        self.assertFalse(manifest_dependency_bump_only(before, after))
+
+    def test_rejects_a_type_change(self):
+        before = {"dependencies": {"axios": "^1.20.0"}}
+        after = {"dependencies": {"axios": {"version": "^1.22.0"}}}
+        self.assertFalse(manifest_dependency_bump_only(before, after))
 
 
 class UpdateTimeoutTests(unittest.TestCase):
