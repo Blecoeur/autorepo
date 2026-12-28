@@ -4,8 +4,8 @@
 # automatic runs; manual dispatch stays available from the Actions tab.
 #
 # Pinned to the main SHA that contains the scheduler fixes (scoped
-# action_required approvals, stalled-update closure). Bump the pin to pick
-# up later scheduler changes.
+# action_required approvals, stalled-update closure, Dependabot-native
+# pin/manifest auto-merge). Bump the pin to pick up later scheduler changes.
 name: Autorepo
 on:
   workflow_run:
@@ -36,4 +36,4 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Reconcile maintenance backlog
-        uses: Blecoeur/autorepo@4949f25886eac31557c981ef288d72785371f04b # v1
+        uses: Blecoeur/autorepo@5ffe1c101e4de1733e31da6c2fd0388638a7e4f8 # v1
