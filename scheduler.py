@@ -26,7 +26,7 @@ SUPPORTED_LOCKFILES = {
     "poetry.lock", "uv.lock", "Pipfile.lock", "Gemfile.lock", "go.sum", "composer.lock",
 }
 SHA = re.compile(r"[0-9a-f]{40}")
-PIN_LINE = re.compile(r"[+-]\s*uses:\s*\S+@\S+(\s+#.*)?")
+PIN_LINE = re.compile(r"[+-]\s*(?:-\s+)?uses:\s*\S+@\S+(\s+#.*)?")
 DOCKER_PIN_LINE = re.compile(
     r"[+-]\s*FROM\s+(--platform=\S+\s+)?\S+[@:]\S+(\s+AS\s+\S+)?\s*(#.*)?", re.IGNORECASE)
 MUTABLE_MANIFEST_SECTIONS = {
