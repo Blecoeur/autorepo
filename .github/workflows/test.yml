@@ -35,7 +35,7 @@ jobs:
       contents: read
       pull-requests: read
     steps:
-      - uses: Blecoeur/autorepo/validate@4949f25886eac31557c981ef288d72785371f04b # v1
+      - uses: Blecoeur/autorepo/validate@5ffe1c101e4de1733e31da6c2fd0388638a7e4f8 # v1
         with:
           branch: main
           pr: ${{ inputs.pr }}
@@ -50,10 +50,15 @@ jobs:
           HEAD_SHA: ${{ inputs.head }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA?per_page=1" |
-            jq -e '.files | length > 0 and length < 300 and all(.[];
-              ([.filename, .previous_filename // ""] | all(.[];
-                (startswith(".github/workflows/") or
-                startswith("tests/")) | not)))'
+            jq -e '
+              def changelines: (.patch // "") | split("\n") | map(select(startswith("+") or startswith("-")));
+              def pinonly: (changelines | length > 0) and (changelines | all(.[]; test("^[+-]\\s*(-\\s+)?uses:\\s*\\S+@\\S+(\\s+#.*)?$")));
+              .files | length > 0 and length < 300 and all(.[];
+                if ([.filename, .previous_filename // ""] | any(.[]; startswith(".github/workflows/")))
+                then pinonly
+                else ([.filename, .previous_filename // ""] | all(.[];
+                  startswith("tests/") | not))
+                end)'
 
   unit:
     needs: validation-request
