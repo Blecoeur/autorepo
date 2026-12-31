@@ -36,4 +36,4 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Reconcile maintenance backlog
-        uses: Blecoeur/autorepo@5ffe1c101e4de1733e31da6c2fd0388638a7e4f8 # v1
+        uses: Blecoeur/autorepo@e69f98f34786999c2a42a5a00c7ab1ccea77fc09 # v1
